@@ -29,6 +29,19 @@ use crate::platform::LocalClipboardEvent;
 /// Maximum time a synchronous Windows `WM_RENDERFORMAT` waits for the Linux
 /// peer to stream clipboard data back.
 const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum size for eager UTF-8 text prefetch (avoids `WM_RENDERFORMAT` races
+/// with Windows Clipboard History and keeps pasted text alive across disconnects).
+const EAGER_TEXT_MAX: usize = 1024 * 1024;
+const EAGER_TEXT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn pick_text_mime(mimes: &[String]) -> Option<String> {
+    for preferred in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+        if let Some(found) = mimes.iter().find(|m| m.eq_ignore_ascii_case(preferred)) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
 
 #[derive(Default)]
 struct LocalOffer {
@@ -40,6 +53,7 @@ struct LocalOffer {
 #[derive(Default)]
 struct RemoteOffer {
     serial: u32,
+    text_mime: Option<String>,
     files: Vec<ClipboardFile>,
     spooled: Rc<OnceCell<Vec<PathBuf>>>,
     spool: Option<Rc<Spool>>,
@@ -97,10 +111,15 @@ impl Bridge {
 
     fn on_remote_offer(&self, serial: u32, mime_types: Vec<String>, files: Vec<ClipboardFile>) {
         let advertise = local_mimes_for_offer(&mime_types, !files.is_empty());
+        let text_mime = pick_text_mime(&mime_types);
+        let has_binary = advertise
+            .iter()
+            .any(|m| m == "image/png" || m == "text/uri-list");
         let previous = std::mem::replace(
             &mut *self.remote.borrow_mut(),
             RemoteOffer {
                 serial,
+                text_mime: text_mime.clone(),
                 files,
                 ..RemoteOffer::default()
             },
@@ -108,8 +127,56 @@ impl Bridge {
         if let Some(spool) = previous.spool {
             retire(spool);
         }
-        if let Some(backend) = &self.backend {
-            backend.advertise(advertise);
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if advertise.is_empty() {
+            // Never wipe the local Windows clipboard on an empty remote offer.
+            return;
+        }
+        if let Some(mime) = text_mime {
+            // Eagerly fetch remote UTF-8 text before touching the Windows clipboard
+            // so Windows Clipboard History / other apps never hit WM_RENDERFORMAT
+            // races, and failed/aborted transfers never wipe the user's clipboard.
+            let transfers = self.transfers.clone();
+            let remote = self.remote.clone();
+            tokio::task::spawn_local(async move {
+                let buf = Rc::new(RefCell::new(Vec::new()));
+                let sink = VecSink::new(buf.clone(), EAGER_TEXT_MAX);
+                let res = tokio::time::timeout(
+                    EAGER_TEXT_TIMEOUT,
+                    transfers.fetch(
+                        ClipboardItem::Mime(mime),
+                        serial,
+                        sink,
+                        Some(EAGER_TEXT_MAX as u64),
+                    ),
+                )
+                .await;
+                // Drop stale fetches if a newer offer arrived in the meantime.
+                if remote.borrow().serial != serial {
+                    return;
+                }
+                match res {
+                    Ok(Ok(_)) => {
+                        let data = std::mem::take(&mut *buf.borrow_mut());
+                        backend.advertise(advertise, Some(data));
+                    }
+                    _ => {
+                        // Only advertise binary formats if present; never replace the
+                        // local clipboard with an empty text placeholder on fetch failure.
+                        if has_binary {
+                            let non_text: Vec<String> = advertise
+                                .into_iter()
+                                .filter(|m| m == "image/png" || m == "text/uri-list")
+                                .collect();
+                            backend.advertise(non_text, None);
+                        }
+                    }
+                }
+            });
+        } else {
+            backend.advertise(advertise, None);
         }
     }
 
@@ -206,20 +273,28 @@ impl Bridge {
     }
 
     fn on_render_mime(&self, mime_type: String, reply: std_mpsc::SyncSender<Option<Vec<u8>>>) {
-        let serial = self.remote.borrow().serial;
+        let (serial, actual_mime) = {
+            let r = self.remote.borrow();
+            let actual = if mime_type.starts_with("text/plain") {
+                r.text_mime.clone().unwrap_or(mime_type)
+            } else {
+                mime_type
+            };
+            (r.serial, actual)
+        };
         if serial == 0 {
             let _ = reply.send(None);
             return;
         }
         let transfers = self.transfers.clone();
         self.jobs
-            .run(describe_mime(&mime_type), None, |meter| async move {
+            .run(describe_mime(&actual_mime), None, |meter| async move {
                 let buf = Rc::new(RefCell::new(Vec::new()));
                 let sink = VecSink::new(buf.clone(), MAX_ITEM as usize);
                 let res = tokio::time::timeout(
                     RENDER_TIMEOUT,
                     transfers.fetch(
-                        ClipboardItem::Mime(mime_type),
+                        ClipboardItem::Mime(actual_mime),
                         serial,
                         meter.wrap(sink),
                         Some(MAX_ITEM),
@@ -379,7 +454,7 @@ mod win_impl {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
@@ -391,7 +466,7 @@ mod win_impl {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
         TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
-        WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+        WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
     };
 
     const WM_GLIFF_OFFER: u32 = WM_APP + 1;
@@ -400,6 +475,7 @@ mod win_impl {
 
     struct OfferCmd {
         mimes: Vec<String>,
+        eager_text: Option<Vec<u8>>,
     }
 
     struct ReadCmd {
@@ -412,15 +488,41 @@ mod win_impl {
         png_fmt: u32,
         /// Sequence number immediately after WE wrote the clipboard, used as loop guard.
         own_seq: Arc<AtomicU32>,
+        /// True while `handle_offer` is updating the Windows clipboard.
+        in_offer: bool,
         /// Which mime types we currently advertise for delayed rendering.
         offered_text: bool,
         offered_png: bool,
         offered_files: bool,
     }
 
-    pub struct WinClipboard {
+    struct ClipboardInner {
         hwnd: isize,
-        thread: Option<std::thread::JoinHandle<()>>,
+        thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl Drop for ClipboardInner {
+        fn drop(&mut self) {
+            // SAFETY: Asking our message-only window to close and exit its message loop.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    WM_GLIFF_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            if let Ok(mut guard) = self.thread.lock() {
+                if let Some(t) = guard.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct WinClipboard {
+        inner: Arc<ClipboardInner>,
     }
 
     impl WinClipboard {
@@ -434,17 +536,19 @@ mod win_impl {
                 .recv()
                 .context("clipboard thread exited before creating window")??;
             Ok(Self {
-                hwnd,
-                thread: Some(thread),
+                inner: Arc::new(ClipboardInner {
+                    hwnd,
+                    thread: std::sync::Mutex::new(Some(thread)),
+                }),
             })
         }
 
-        pub fn advertise(&self, mimes: Vec<String>) {
-            let boxed = Box::into_raw(Box::new(OfferCmd { mimes }));
+        pub fn advertise(&self, mimes: Vec<String>, eager_text: Option<Vec<u8>>) {
+            let boxed = Box::into_raw(Box::new(OfferCmd { mimes, eager_text }));
             // SAFETY: Posting owned heap pointer to our message-only window which frees it.
             let ok = unsafe {
                 PostMessageW(
-                    Some(HWND(self.hwnd as *mut _)),
+                    Some(HWND(self.inner.hwnd as *mut _)),
                     WM_GLIFF_OFFER,
                     WPARAM(0),
                     LPARAM(boxed as isize),
@@ -465,7 +569,7 @@ mod win_impl {
             // SAFETY: Posting owned heap pointer to our message-only window which frees it.
             let ok = unsafe {
                 PostMessageW(
-                    Some(HWND(self.hwnd as *mut _)),
+                    Some(HWND(self.inner.hwnd as *mut _)),
                     WM_GLIFF_READ,
                     WPARAM(0),
                     LPARAM(boxed as isize),
@@ -479,23 +583,6 @@ mod win_impl {
             match reply_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(res) => res,
                 Err(_) => Ok(None),
-            }
-        }
-    }
-
-    impl Drop for WinClipboard {
-        fn drop(&mut self) {
-            // SAFETY: Asking our message-only window to close and exit its message loop.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(self.hwnd as *mut _)),
-                    WM_GLIFF_QUIT,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-            if let Some(t) = self.thread.take() {
-                let _ = t.join();
             }
         }
     }
@@ -522,6 +609,7 @@ mod win_impl {
             tx,
             png_fmt,
             own_seq: Arc::new(AtomicU32::new(0)),
+            in_offer: false,
             offered_text: false,
             offered_png: false,
             offered_files: false,
@@ -589,18 +677,39 @@ mod win_impl {
 
         match msg {
             WM_CLIPBOARDUPDATE => {
+                if state.in_offer {
+                    return LRESULT(0);
+                }
+                // Never echo our own clipboard ownership back to the Linux peer:
+                // EmptyClipboard() + SetClipboardData() bump the sequence number
+                // multiple times, so GetClipboardOwner() == hwnd is the exact guard
+                // that prevents infinite clipboard ping-pong loops.
+                // SAFETY: Querying current clipboard owner and sequence number.
+                let is_self_owned = unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == hwnd);
+                if is_self_owned {
+                    return LRESULT(0);
+                }
                 // SAFETY: Querying current clipboard sequence number.
                 let seq = unsafe { GetClipboardSequenceNumber() };
                 if seq != 0 && seq == state.own_seq.load(Ordering::Acquire) {
                     return LRESULT(0);
                 }
+                state.offered_text = false;
+                state.offered_png = false;
+                state.offered_files = false;
                 handle_local_clipboard_update(hwnd, state);
+                LRESULT(0)
+            }
+            WM_DESTROYCLIPBOARD => {
+                state.offered_text = false;
+                state.offered_png = false;
+                state.offered_files = false;
                 LRESULT(0)
             }
             WM_GLIFF_OFFER => {
                 // SAFETY: Reclaiming Box<OfferCmd> passed via PostMessageW.
                 let cmd = unsafe { Box::from_raw(lparam.0 as *mut OfferCmd) };
-                handle_offer(hwnd, state, &cmd.mimes);
+                handle_offer(hwnd, state, &cmd.mimes, cmd.eager_text.as_deref());
                 LRESULT(0)
             }
             WM_GLIFF_READ => {
@@ -638,27 +747,52 @@ mod win_impl {
         }
     }
 
-    fn handle_offer(hwnd: HWND, state: &mut WindowState, mimes: &[String]) {
-        let has_text = mimes
-            .iter()
-            .any(|m| m == "text/plain;charset=utf-8" || m == "text/plain");
+    fn open_clipboard_retry(hwnd: HWND) -> bool {
+        for attempt in 0..5 {
+            // SAFETY: Standard Win32 OpenClipboard on this thread's message window.
+            if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+                return true;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        false
+    }
+
+    fn handle_offer(
+        hwnd: HWND,
+        state: &mut WindowState,
+        mimes: &[String],
+        eager_text: Option<&[u8]>,
+    ) {
+        let has_text = eager_text.is_some()
+            || mimes
+                .iter()
+                .any(|m| m == "text/plain;charset=utf-8" || m == "text/plain");
         let has_png = mimes.iter().any(|m| m == "image/png");
         let has_files = mimes.iter().any(|m| m == "text/uri-list");
-
-        state.offered_text = has_text;
-        state.offered_png = has_png;
-        state.offered_files = has_files;
 
         if !has_text && !has_png && !has_files {
             return;
         }
-        // SAFETY: Standard Win32 OpenClipboard / EmptyClipboard / delayed SetClipboardData sequence.
+        state.in_offer = true;
+        if !open_clipboard_retry(hwnd) {
+            state.in_offer = false;
+            return;
+        }
+        state.offered_text = has_text && eager_text.is_none();
+        state.offered_png = has_png;
+        state.offered_files = has_files;
+
+        // SAFETY: Clipboard is open and owned by `hwnd`; set eager text or delayed formats.
         unsafe {
-            if OpenClipboard(Some(hwnd)).is_err() {
-                return;
-            }
             let _ = EmptyClipboard();
-            if has_text {
+            if let Some(bytes) = eager_text {
+                let wide = utf8_to_win16(bytes);
+                let raw = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
+                put_hglobal(CF_UNICODETEXT.0 as u32, raw);
+            } else if has_text {
                 let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, None);
             }
             if has_png && state.png_fmt != 0 {
@@ -667,11 +801,15 @@ mod win_impl {
             if has_files {
                 let _ = SetClipboardData(CF_HDROP.0 as u32, None);
             }
+            state
+                .own_seq
+                .store(GetClipboardSequenceNumber(), Ordering::Release);
             let _ = CloseClipboard();
             state
                 .own_seq
                 .store(GetClipboardSequenceNumber(), Ordering::Release);
         }
+        state.in_offer = false;
     }
 
     fn handle_render_format(state: &mut WindowState, fmt: u32) {
@@ -802,11 +940,11 @@ mod win_impl {
         } else {
             return Ok(None);
         };
-        // SAFETY: Opening clipboard, locking HGLOBAL handle, copying bytes, closing clipboard.
+        if !open_clipboard_retry(hwnd) {
+            return Ok(None);
+        }
+        // SAFETY: Clipboard is open; lock HGLOBAL handle, copy bytes, close clipboard.
         unsafe {
-            if OpenClipboard(Some(hwnd)).is_err() {
-                return Ok(None);
-            }
             let result = (|| -> Option<Vec<u8>> {
                 let handle = GetClipboardData(fmt).ok()?;
                 let hglobal = HGLOBAL(handle.0);
@@ -846,6 +984,7 @@ mod win_impl {
     use super::*;
     use anyhow::Result;
 
+    #[derive(Clone)]
     pub struct WinClipboard;
 
     impl WinClipboard {
@@ -853,7 +992,7 @@ mod win_impl {
             anyhow::bail!("Win32 clipboard is only available on Windows")
         }
 
-        pub fn advertise(&self, _mimes: Vec<String>) {}
+        pub fn advertise(&self, _mimes: Vec<String>, _eager_text: Option<Vec<u8>>) {}
 
         pub fn read_mime(&self, _mime: &str) -> Result<Option<Vec<u8>>> {
             Ok(None)

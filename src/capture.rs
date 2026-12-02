@@ -38,6 +38,8 @@ pub fn select_monitor(name: Option<&str>) -> Result<(MonitorInfo, Vec<MonitorInf
 ///
 /// Accepts:
 /// - `None`, `""`, `"auto"`, or `"primary"` -> primary monitor (or first)
+/// - `"all"`, `"both"`, or `"combined"` -> synthetic bounding-box monitor spanning
+///   every attached display on the primary adapter (combined continuous desktop)
 /// - Output name with or without `\\.\` prefix (`DISPLAY1`, `display2`, `\\.\DISPLAY2`)
 /// - Shorthand 1-based monitor index or prefix (`1`, `2`, `m2`, `monitor2`)
 fn pick_monitor(monitors: &[MonitorInfo], name: Option<&str>) -> Result<MonitorInfo> {
@@ -53,6 +55,17 @@ fn pick_monitor(monitors: &[MonitorInfo], name: Option<&str>) -> Result<MonitorI
             .find(|m| m.primary)
             .unwrap_or(&monitors[0])
             .clone()),
+        Some(wanted)
+            if wanted.eq_ignore_ascii_case("all")
+                || wanted.eq_ignore_ascii_case("both")
+                || wanted.eq_ignore_ascii_case("combined") =>
+        {
+            if monitors.len() == 1 {
+                Ok(monitors[0].clone())
+            } else {
+                Ok(composite_monitor(monitors)?.0)
+            }
+        }
         Some(wanted) => {
             let key = normalize_output_name(wanted);
             if let Some(m) = monitors
@@ -77,11 +90,60 @@ fn pick_monitor(monitors: &[MonitorInfo], name: Option<&str>) -> Result<MonitorI
             }
             let names: Vec<&str> = monitors.iter().map(|m| m.name.as_str()).collect();
             anyhow::bail!(
-                "display {wanted:?} not found (available: {})",
+                "display {wanted:?} not found (available: {}, or `all`)",
                 names.join(", ")
             )
         }
     }
+}
+
+/// Build a synthetic bounding-box [`MonitorInfo`] (`name = "ALL"`) spanning all
+/// displays attached to the primary adapter, returning `(bounds, outputs)`.
+pub(crate) fn composite_monitor(
+    monitors: &[MonitorInfo],
+) -> Result<(MonitorInfo, Vec<MonitorInfo>)> {
+    if monitors.is_empty() {
+        bail!("no displays attached to the desktop");
+    }
+    let primary_adapter = monitors
+        .iter()
+        .find(|m| m.primary)
+        .unwrap_or(&monitors[0])
+        .adapter_index;
+    let outputs: Vec<MonitorInfo> = monitors
+        .iter()
+        .filter(|m| m.adapter_index == primary_adapter)
+        .cloned()
+        .collect();
+    if outputs.is_empty() {
+        bail!("no displays attached to adapter {primary_adapter}");
+    }
+    let min_x = outputs.iter().map(|m| m.origin_x).min().unwrap_or(0);
+    let min_y = outputs.iter().map(|m| m.origin_y).min().unwrap_or(0);
+    let max_x = outputs
+        .iter()
+        .map(|m| m.origin_x + m.width as i32)
+        .max()
+        .unwrap_or(0);
+    let max_y = outputs
+        .iter()
+        .map(|m| m.origin_y + m.height as i32)
+        .max()
+        .unwrap_or(0);
+    let width = ((max_x - min_x).max(2) as u32 + 1) & !1;
+    let height = ((max_y - min_y).max(2) as u32 + 1) & !1;
+    let bounds = MonitorInfo {
+        name: "ALL".to_string(),
+        width,
+        height,
+        scale: 1.0,
+        origin_x: min_x,
+        origin_y: min_y,
+        primary: false,
+        adapter_index: primary_adapter,
+        output_index: 0,
+    };
+    Ok((bounds, outputs))
 }
 
 /// Parse a 1-based monitor number from normalized forms like `"2"`, `"M2"`,
@@ -227,10 +289,10 @@ mod win {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-        ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE,
+        ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
@@ -840,12 +902,73 @@ mod win {
         }
     }
 
+    struct CompositeOutput {
+        info: MonitorInfo,
+        dupl: IDXGIOutputDuplication,
+        has_frame: bool,
+    }
+
+    struct CompositeState {
+        canvas: ID3D11Texture2D,
+        outputs: Vec<CompositeOutput>,
+    }
+
+    fn create_black_canvas(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<ID3D11Texture2D> {
+        let zeros = vec![0u8; (width as usize) * (height as usize) * 4];
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: zeros.as_ptr().cast(),
+            SysMemPitch: width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        // SAFETY: `desc` and `init` describe a live zero-filled BGRA buffer matching width*height.
+        unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }
+            .context("CreateTexture2D (composite canvas) failed")?;
+        tex.ok_or_else(|| anyhow!("CreateTexture2D returned no composite canvas"))
+    }
+
+    fn open_composite(device: &SharedDevice) -> Result<(MonitorInfo, CompositeState)> {
+        let monitors = list_monitors()?;
+        let (bounds, outputs_info) = super::composite_monitor(&monitors)?;
+        let mut outputs = Vec::with_capacity(outputs_info.len());
+        for m in outputs_info {
+            let dupl = open_duplication(device, &m)?;
+            outputs.push(CompositeOutput {
+                info: m,
+                dupl,
+                has_frame: false,
+            });
+        }
+        let canvas = create_black_canvas(device.device(), bounds.width, bounds.height)?;
+        Ok((bounds, CompositeState { canvas, outputs }))
+    }
+
     struct CaptureWorker {
         device: SharedDevice,
         monitor: MonitorInfo,
         tx: UnboundedSender<CaptureEvent>,
         control: Arc<Control>,
         dupl: Option<IDXGIOutputDuplication>,
+        composite: Option<CompositeState>,
         pool: Arc<TexturePool>,
         last: Option<Arc<PooledTexture>>,
         need_full_frame: bool,
@@ -858,6 +981,35 @@ mod win {
             tx: UnboundedSender<CaptureEvent>,
             control: Arc<Control>,
         ) -> Result<Self> {
+            if monitor.name.eq_ignore_ascii_case("ALL") {
+                let (bounds, comp) = open_composite(&device)?;
+                tracing::info!(
+                    display = "ALL",
+                    outputs = comp.outputs.len(),
+                    width = bounds.width,
+                    height = bounds.height,
+                    origin_x = bounds.origin_x,
+                    origin_y = bounds.origin_y,
+                    "combined multi-monitor desktop duplication started"
+                );
+                let pool = Arc::new(TexturePool::new(
+                    bounds.width,
+                    bounds.height,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ));
+                return Ok(Self {
+                    device,
+                    monitor: bounds,
+                    tx,
+                    control,
+                    dupl: None,
+                    composite: Some(comp),
+                    pool,
+                    last: None,
+                    need_full_frame: true,
+                });
+            }
+
             let dupl = open_duplication(&device, &monitor)?;
             tracing::info!(
                 display = %monitor.name,
@@ -877,6 +1029,7 @@ mod win {
                 tx,
                 control,
                 dupl: Some(dupl),
+                composite: None,
                 pool,
                 last: None,
                 need_full_frame: true,
@@ -898,6 +1051,9 @@ mod win {
         }
 
         fn run(&mut self) -> Result<()> {
+            if self.composite.is_some() {
+                return self.run_composite();
+            }
             let mut idle_streak: u32 = 0;
             let mut first_frame_wait_start = Instant::now();
             loop {
@@ -1067,6 +1223,299 @@ mod win {
             }
         }
 
+        /// Combined multi-monitor capture loop: duplicates every output on the
+        /// primary GPU adapter and blits updated outputs zero-copy into one
+        /// persistent virtual-desktop canvas (`CopySubresourceRegion`).
+        fn run_composite(&mut self) -> Result<()> {
+            let mut idle_streak: u32 = 0;
+            let mut first_frame_wait_start = Instant::now();
+            loop {
+                let Some((_frame_requested, recapture)) = self.control.wait_for_demand() else {
+                    return Ok(());
+                };
+                if self.tx.is_closed() {
+                    return Ok(());
+                }
+                if self.composite.is_none() {
+                    if !self.reopen_composite() {
+                        return Ok(());
+                    }
+                    idle_streak = 0;
+                    first_frame_wait_start = Instant::now();
+                    continue;
+                }
+
+                let bounds = self.monitor.clone();
+                let mut events: Vec<CaptureEvent> = Vec::new();
+                let mut updated_any = false;
+                let mut lost = false;
+
+                if let Some(comp) = self.composite.as_mut() {
+                    let ctx = self.device.context();
+                    for slot in &mut comp.outputs {
+                        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                        let mut resource: Option<IDXGIResource> = None;
+                        // SAFETY: `slot.dupl` is valid and both out pointers reference live locals.
+                        let acquired = unsafe {
+                            slot.dupl
+                                .AcquireNextFrame(ACQUIRE_TIMEOUT_MS, &mut info, &mut resource)
+                        };
+                        match acquired {
+                            Ok(()) => {}
+                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
+                            Err(e) => {
+                                tracing::info!(
+                                    display = %slot.info.name,
+                                    error = %e,
+                                    "combined desktop duplication lost; recreating"
+                                );
+                                drop(resource);
+                                lost = true;
+                                break;
+                            }
+                        }
+
+                        if info.PointerShapeBufferSize > 0 {
+                            if let Ok(Some(c)) =
+                                read_pointer_shape(&slot.dupl, info.PointerShapeBufferSize)
+                            {
+                                events.push(CaptureEvent::CursorShape {
+                                    width: c.width,
+                                    height: c.height,
+                                    hot_x: c.hot_x,
+                                    hot_y: c.hot_y,
+                                    argb: c.bgra,
+                                });
+                            }
+                        }
+
+                        if info.LastMouseUpdateTime != 0 && info.PointerPosition.Visible.as_bool() {
+                            let gx = (slot.info.origin_x - bounds.origin_x)
+                                + info.PointerPosition.Position.x;
+                            let gy = (slot.info.origin_y - bounds.origin_y)
+                                + info.PointerPosition.Position.y;
+                            events.push(CaptureEvent::CursorPos {
+                                x: f64::from(gx),
+                                y: f64::from(gy),
+                                visible: true,
+                            });
+                        }
+
+                        let desktop_changed = info.LastPresentTime != 0
+                            && (!slot.has_frame
+                                || (info.AccumulatedFrames > 0
+                                    && info.TotalMetadataBufferSize > 0));
+                        if desktop_changed {
+                            if let Some(res) = resource.as_ref() {
+                                if let Ok(src) = res.cast::<ID3D11Texture2D>() {
+                                    let dst_x =
+                                        (slot.info.origin_x - bounds.origin_x).max(0) as u32;
+                                    let dst_y =
+                                        (slot.info.origin_y - bounds.origin_y).max(0) as u32;
+                                    // SAFETY: Both textures belong to the shared D3D11 device and
+                                    // the output rectangle fits within `comp.canvas`.
+                                    unsafe {
+                                        ctx.CopySubresourceRegion(
+                                            &comp.canvas,
+                                            0,
+                                            dst_x,
+                                            dst_y,
+                                            0,
+                                            &src,
+                                            0,
+                                            None,
+                                        );
+                                    }
+                                    slot.has_frame = true;
+                                    updated_any = true;
+                                }
+                            }
+                        }
+                        drop(resource);
+                        // SAFETY: Frame was acquired above and GPU blit was submitted.
+                        if let Err(e) = unsafe { slot.dupl.ReleaseFrame() } {
+                            tracing::info!(
+                                display = %slot.info.name,
+                                error = %e,
+                                "combined ReleaseFrame failed; recreating"
+                            );
+                            lost = true;
+                            break;
+                        }
+                    }
+
+                    // Populate any static output that hasn't presented yet after ~120 ms
+                    // so all monitors render immediately in the combined view.
+                    if !lost
+                        && (recapture
+                            || first_frame_wait_start.elapsed() >= Duration::from_millis(120))
+                    {
+                        for slot in &mut comp.outputs {
+                            if !slot.has_frame {
+                                match capture_gdi_bgra(&slot.info) {
+                                    Ok(pixels) => {
+                                        let dst_x =
+                                            (slot.info.origin_x - bounds.origin_x).max(0) as u32;
+                                        let dst_y =
+                                            (slot.info.origin_y - bounds.origin_y).max(0) as u32;
+                                        let dst_box = D3D11_BOX {
+                                            left: dst_x,
+                                            top: dst_y,
+                                            front: 0,
+                                            right: (dst_x + slot.info.width).min(bounds.width),
+                                            bottom: (dst_y + slot.info.height).min(bounds.height),
+                                            back: 1,
+                                        };
+                                        // SAFETY: `pixels` matches `slot.info.width * slot.info.height * 4`
+                                        // and `dst_box` is clamped within `comp.canvas`.
+                                        unsafe {
+                                            ctx.UpdateSubresource(
+                                                &comp.canvas,
+                                                0,
+                                                Some(&dst_box),
+                                                pixels.as_ptr().cast(),
+                                                slot.info.width * 4,
+                                                0,
+                                            );
+                                        }
+                                        slot.has_frame = true;
+                                        updated_any = true;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            display = %slot.info.name,
+                                            error = %err,
+                                            "initial composite GDI snapshot failed"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if lost {
+                    if !self.reopen_composite() {
+                        return Ok(());
+                    }
+                    idle_streak = 0;
+                    first_frame_wait_start = Instant::now();
+                    continue;
+                }
+
+                for event in events {
+                    if !self.send(event) {
+                        return Ok(());
+                    }
+                }
+
+                if updated_any {
+                    let canvas = self
+                        .composite
+                        .as_ref()
+                        .expect("composite state active")
+                        .canvas
+                        .clone();
+                    let tex = self.copy_canvas(&canvas)?;
+                    self.need_full_frame = false;
+                    self.last = Some(Arc::clone(&tex));
+                    idle_streak = 0;
+                    if !self.send_frame(tex) {
+                        return Ok(());
+                    }
+                } else if recapture {
+                    if let Some(last) = self.last.clone() {
+                        if !self.send_frame(last) {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let interval = idle_poll_interval(idle_streak);
+                    idle_streak = idle_streak.saturating_add(1);
+                    let (stopped, active) = self.control.sleep_idle(interval);
+                    if stopped {
+                        return Ok(());
+                    }
+                    if active {
+                        idle_streak = 0;
+                    }
+                }
+            }
+        }
+
+        fn copy_canvas(&mut self, canvas: &ID3D11Texture2D) -> Result<Arc<PooledTexture>> {
+            let w = self.monitor.width;
+            let h = self.monitor.height;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ..Default::default()
+            };
+            if !self.pool.matches(&desc) {
+                self.pool = Arc::new(TexturePool::new(w, h, DXGI_FORMAT_B8G8R8A8_UNORM));
+            }
+            let slot = self.pool.take(self.device.device())?;
+            let ctx = self.device.context();
+            // SAFETY: Both textures belong to this device and have identical size & format.
+            unsafe {
+                ctx.CopyResource(&slot.texture, canvas);
+                ctx.Flush();
+            }
+            Ok(Arc::new(PooledTexture {
+                texture: slot.texture,
+                srv: slot.srv,
+                width: w,
+                height: h,
+                pool: Arc::downgrade(&self.pool),
+            }))
+        }
+
+        fn reopen_composite(&mut self) -> bool {
+            self.composite = None;
+            let mut backoff = REOPEN_BACKOFF;
+            let mut warned = false;
+            loop {
+                if self.control.sleep(backoff) || self.tx.is_closed() {
+                    return false;
+                }
+                match open_composite(&self.device) {
+                    Ok((bounds, comp)) => {
+                        let old = &self.monitor;
+                        let changed = bounds.width != old.width
+                            || bounds.height != old.height
+                            || bounds.origin_x != old.origin_x
+                            || bounds.origin_y != old.origin_y;
+                        if changed {
+                            tracing::info!(
+                                width = bounds.width,
+                                height = bounds.height,
+                                outputs = comp.outputs.len(),
+                                "combined display geometry changed"
+                            );
+                            self.last = None;
+                            if !self.send(CaptureEvent::MonitorChanged(bounds.clone())) {
+                                return false;
+                            }
+                        }
+                        self.monitor = bounds;
+                        self.composite = Some(comp);
+                        self.need_full_frame = true;
+                        return true;
+                    }
+                    Err(e) => {
+                        if !warned {
+                            tracing::warn!(
+                                "cannot recreate combined desktop duplication yet: {e:#}"
+                            );
+                            warned = true;
+                        }
+                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                    }
+                }
+            }
+        }
+
         /// Grab a one-shot GDI snapshot on a static monitor so the client
         /// renders immediately without waiting for DWM to present a new frame.
         fn try_initial_gdi_snapshot(&mut self) -> Option<Arc<PooledTexture>> {
@@ -1093,80 +1542,7 @@ mod win {
         fn snapshot_gdi(&mut self) -> Result<Arc<PooledTexture>> {
             let w = self.monitor.width;
             let h = self.monitor.height;
-            if w == 0 || h == 0 {
-                bail!("empty monitor extent");
-            }
-            // SAFETY: Win32 GDI desktop DC, compatible DC, and bitmap handles
-            // are strictly paired with ReleaseDC / DeleteDC / DeleteObject below.
-            let pixels = unsafe {
-                let screen_dc = GetDC(None);
-                if screen_dc.is_invalid() {
-                    bail!("GetDC(NULL) failed");
-                }
-                let mem_dc = CreateCompatibleDC(Some(screen_dc));
-                if mem_dc.is_invalid() {
-                    ReleaseDC(None, screen_dc);
-                    bail!("CreateCompatibleDC failed");
-                }
-                let bmp = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
-                if bmp.is_invalid() {
-                    let _ = DeleteDC(mem_dc);
-                    ReleaseDC(None, screen_dc);
-                    bail!("CreateCompatibleBitmap failed");
-                }
-                let old = SelectObject(mem_dc, bmp.into());
-                let blt = BitBlt(
-                    mem_dc,
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    Some(screen_dc),
-                    self.monitor.origin_x,
-                    self.monitor.origin_y,
-                    SRCCOPY,
-                );
-                let mut bi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w as i32,
-                        biHeight: -(h as i32), // top-down BGRA
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-                let rows = if blt.is_ok() {
-                    GetDIBits(
-                        mem_dc,
-                        bmp,
-                        0,
-                        h,
-                        Some(pixels.as_mut_ptr().cast()),
-                        &mut bi,
-                        DIB_RGB_COLORS,
-                    )
-                } else {
-                    0
-                };
-                let _ = SelectObject(mem_dc, old);
-                let _ = DeleteObject(bmp.into());
-                let _ = DeleteDC(mem_dc);
-                ReleaseDC(None, screen_dc);
-                blt.context("BitBlt failed")?;
-                if rows == 0 {
-                    bail!("GetDIBits returned 0 scanlines");
-                }
-                // Force opaque alpha (GDI leaves alpha byte 0 on some surfaces).
-                for px in pixels.as_chunks_mut::<4>().0 {
-                    px[3] = 0xFF;
-                }
-                pixels
-            };
-
+            let pixels = capture_gdi_bgra(&self.monitor)?;
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -1273,6 +1649,84 @@ mod win {
                     }
                 }
             }
+        }
+    }
+
+    fn capture_gdi_bgra(mon: &MonitorInfo) -> Result<Vec<u8>> {
+        let w = mon.width;
+        let h = mon.height;
+        if w == 0 || h == 0 {
+            bail!("empty monitor extent");
+        }
+        // SAFETY: Win32 GDI desktop DC, compatible DC, and bitmap handles
+        // are strictly paired with ReleaseDC / DeleteDC / DeleteObject below.
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                bail!("GetDC(NULL) failed");
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                ReleaseDC(None, screen_dc);
+                bail!("CreateCompatibleDC failed");
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                bail!("CreateCompatibleBitmap failed");
+            }
+            let old = SelectObject(mem_dc, bmp.into());
+            let blt = BitBlt(
+                mem_dc,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                Some(screen_dc),
+                mon.origin_x,
+                mon.origin_y,
+                SRCCOPY,
+            );
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down BGRA
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+            let rows = if blt.is_ok() {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h,
+                    Some(pixels.as_mut_ptr().cast()),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            blt.context("BitBlt failed")?;
+            if rows == 0 {
+                bail!("GetDIBits returned 0 scanlines");
+            }
+            // Force opaque alpha (GDI leaves alpha byte 0 on some surfaces).
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            Ok(pixels)
         }
     }
 
@@ -1451,6 +1905,29 @@ mod tests {
             pick_monitor(&monitors, Some("primary")).unwrap().name,
             "DISPLAY1"
         );
+    }
+
+    #[test]
+    fn selects_all_monitors_as_combined_bounding_box() {
+        let mut m2 = monitor("DISPLAY2", 1920, 0);
+        m2.width = 1366;
+        m2.height = 768;
+        let monitors = [monitor("DISPLAY1", 0, 0), m2];
+        let all = pick_monitor(&monitors, Some("all")).unwrap();
+        assert_eq!(all.name, "ALL");
+        assert_eq!((all.origin_x, all.origin_y), (0, 0));
+        assert_eq!((all.width, all.height), (3286, 1080));
+        assert_eq!(all.scale, 1.0);
+
+        // Negative origin monitor on the left: bounding box shifts origin left.
+        let left_and_right = [monitor("DISPLAY2", -1920, -100), monitor("DISPLAY1", 0, 0)];
+        let all2 = pick_monitor(&left_and_right, Some("combined")).unwrap();
+        assert_eq!((all2.origin_x, all2.origin_y), (-1920, -100));
+        assert_eq!((all2.width, all2.height), (3840, 1180));
+
+        // Single monitor passes through without synthetic composite.
+        let single = [monitor("DISPLAY1", 0, 0)];
+        assert_eq!(pick_monitor(&single, Some("all")).unwrap().name, "DISPLAY1");
     }
 
     #[test]

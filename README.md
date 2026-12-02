@@ -12,7 +12,7 @@ Connect directly from your unmodified Linux `gliff` client to any Windows 10/11 
 - **Automatic CPU fallback:** If hardware encoding is unavailable (or with `--video cpu`), seamlessly falls back to upstream `gliff-sw` (OpenH264).
 - **Embedded SSH server (`russh`):** Pure Rust, public-key authentication only (`authorized_keys`), running directly in the interactive desktop session — no Windows OpenSSH Server or WSL required.
 - **Full control over Task Manager, UAC & Lock Screen:** Built-in `--install` registers `gliff-win` as a native Windows `SYSTEM` service (`GliffWin`) in `C:\Program Files\gliff-win\`, auto-starting on boot before login and switching automatically between the user desktop and the Windows Secure Desktop (`OpenInputDesktop` / `SetThreadDesktop`).
-- **Effortless multi-monitor support:** Open primary or secondary monitors (`DISPLAY1`, `DISPLAY2`, `DISPLAY3`, …) simultaneously in separate Gliff tabs using simple SSH usernames like `2@winpc` or `display2@winpc`.
+- **Effortless multi-monitor & combined desktop support:** Open individual monitors (`winpc`, `2@winpc`, `3@winpc`) in separate Gliff tabs, **or** connect to **`all@winpc`** (`--output all`) to composite every monitor zero-copy on the GPU into one continuous virtual desktop (drag icons and windows seamlessly across monitors!).
 - **Native cursor, input & clipboard:** Hardware cursor shape/position from DXGI, evdev → PS/2 Set 1 scancode keyboard + clamped virtual-desktop absolute pointer via `SendInput`, and lazy bidirectional clipboard (UTF-8 text, PNG images, and files via `CF_HDROP`).
 - **100% compatible with Linux Gliff:** Reuses upstream [`gliff-proto`](https://github.com/omacom/gliff), `gliff-transport`, and `gliff-sw` directly over the Gliff v1 wire protocol, including GCC/BBR congestion control and the 7-level adaptive quality ladder.
 
@@ -91,9 +91,12 @@ gliff 2@winpc              # DISPLAY2
 gliff display2@winpc       # DISPLAY2
 gliff 3@winpc              # DISPLAY3
 gliff --output DISPLAY2 winpc
+
+# Combined virtual desktop across ALL monitors in one continuous view
+gliff all@winpc            # or: gliff --output all winpc
 ```
 
-You can open multiple displays at the same time in separate Gliff tabs (`winpc` for Monitor 1, `2@winpc` for Monitor 2, etc.).
+You can open individual monitors simultaneously in separate Gliff tabs (`winpc` + `2@winpc`), or use **`all@winpc`** to view all monitors together and drag windows/icons across screen edges with full mouse continuity. *(Note: Windows DXGI allows one duplication per display at a time, so disconnect single-monitor tabs before opening `all@winpc`.)*
 
 ### Useful SSH utilities
 
@@ -112,7 +115,7 @@ ssh winpc status     # Show server PID, elevation status (SYSTEM), and attached 
 | `--uninstall` | Stop and remove the `GliffWin` service, Firewall rule, and installed binary. |
 | `--add-key "<pubkey>"` | Add an OpenSSH public key to `authorized_keys` (can be combined with `--install`). |
 | `--ssh 0.0.0.0:2222` | Embedded SSH server bind address (default `0.0.0.0:2222`). |
-| `--output <name>` | Mirror a specific display (`DISPLAY1`, `2`, `display2`, `m2`, `primary`, or `auto`). |
+| `--output <name>` | Mirror a specific display (`DISPLAY1`, `2`, `display2`, `m2`, `primary`, `auto`) or `all` for a combined multi-monitor canvas. |
 | `--list-outputs` | Print attached Windows displays and exit. |
 | `--video gpu\|cpu` | Force GPU (`D3D11 + Media Foundation`, default with CPU fallback) or CPU (`OpenH264`). |
 | `--low-bandwidth` | Use single-stream 4:2:0 instead of dual-stream 4:4:4. |

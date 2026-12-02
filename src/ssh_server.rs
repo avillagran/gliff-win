@@ -493,6 +493,9 @@ pub fn parse_user_output(user: &str) -> Option<String> {
     if upper == "PRIMARY" {
         return Some("primary".into());
     }
+    if matches!(upper.as_str(), "ALL" | "BOTH" | "COMBINED") {
+        return Some("all".into());
+    }
     let idx = parse_monitor_index(&upper)?;
     Some(idx.to_string())
 }
@@ -531,6 +534,10 @@ mod tests {
         assert_eq!(parse_user_output("alice+2").as_deref(), Some("2"));
         assert_eq!(parse_user_output("alice+display3").as_deref(), Some("3"));
         assert_eq!(parse_user_output("primary").as_deref(), Some("primary"));
+        assert_eq!(parse_user_output("all").as_deref(), Some("all"));
+        assert_eq!(parse_user_output("ALL").as_deref(), Some("all"));
+        assert_eq!(parse_user_output("both").as_deref(), Some("all"));
+        assert_eq!(parse_user_output("alice+all").as_deref(), Some("all"));
         assert_eq!(parse_user_output("alice"), None);
         assert_eq!(parse_user_output("admin"), None);
         assert_eq!(parse_user_output("0"), None);
