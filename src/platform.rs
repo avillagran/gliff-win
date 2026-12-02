@@ -349,6 +349,92 @@ pub fn is_elevated() -> bool {
     false
 }
 
+/// Outcome of an interactive Windows desktop Yes/No confirmation dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptOutcome {
+    /// The local Windows user explicitly clicked Yes.
+    Approved,
+    /// The local Windows user clicked No or dismissed the dialog.
+    Denied,
+    /// No response was received before the timeout elapsed.
+    TimedOut,
+    /// No interactive console session is available (or non-Windows host).
+    Unavailable,
+}
+
+/// Display a native top-most Yes/No confirmation dialog on the active Windows
+/// console desktop via `WTSSendMessageW`, defaulting to **No** (`MB_DEFBUTTON2`)
+/// and automatically closing after `timeout_secs` seconds.
+///
+/// Works both when running as the elevated `SYSTEM` service and when running
+/// interactively in a user session.
+#[cfg(windows)]
+pub fn prompt_yes_no(title: &str, message: &str, timeout_secs: u32) -> PromptOutcome {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSSendMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        MESSAGEBOX_RESULT,
+    };
+
+    // Win32 WTSSendMessage return values for timeout / async (from wtsapi32.h).
+    const IDTIMEOUT_VAL: i32 = 32_000;
+    const IDASYNC_VAL: i32 = 32_001;
+
+    // SAFETY: WTSGetActiveConsoleSessionId has no preconditions.
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == 0xFFFF_FFFF {
+        return PromptOutcome::Unavailable;
+    }
+
+    let title_w: Vec<u16> = std::ffi::OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let msg_w: Vec<u16> = std::ffi::OsStr::new(message)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let title_bytes = (title_w.len().saturating_sub(1) * std::mem::size_of::<u16>()) as u32;
+    let msg_bytes = (msg_w.len().saturating_sub(1) * std::mem::size_of::<u16>()) as u32;
+
+    let style = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND;
+    let mut response = MESSAGEBOX_RESULT(0);
+
+    // SAFETY: `title_w` and `msg_w` are NUL-terminated UTF-16 strings with matching
+    // byte counts; `None` selects WTS_CURRENT_SERVER_HANDLE (local machine).
+    let res = unsafe {
+        WTSSendMessageW(
+            None,
+            session_id,
+            PCWSTR(title_w.as_ptr()),
+            title_bytes,
+            PCWSTR(msg_w.as_ptr()),
+            msg_bytes,
+            style,
+            timeout_secs,
+            &mut response,
+            true,
+        )
+    };
+    if res.is_err() {
+        return PromptOutcome::Unavailable;
+    }
+    if response == IDYES {
+        PromptOutcome::Approved
+    } else if response.0 == IDTIMEOUT_VAL || response.0 == IDASYNC_VAL {
+        PromptOutcome::TimedOut
+    } else {
+        PromptOutcome::Denied
+    }
+}
+
+#[cfg(not(windows))]
+pub fn prompt_yes_no(_title: &str, _message: &str, _timeout_secs: u32) -> PromptOutcome {
+    PromptOutcome::Unavailable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

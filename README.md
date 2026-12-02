@@ -10,7 +10,7 @@ Connect directly from your unmodified Linux `gliff` client to any Windows 10/11 
 
 - **Zero-copy GPU 4:4:4 pipeline (default):** DXGI Desktop Duplication (`ID3D11Texture2D`) → D3D11 HLSL compute shader ([`shaders/split.hlsl`](shaders/split.hlsl), bit-exact port of `gliff-vk`'s `split.comp`) → dual Hardware H.264 encoders via Windows Media Foundation (`IMFDXGIDeviceManager`, High profile, CABAC, 8×8 DCT, `MaxQP=18` on luma).
 - **Automatic CPU fallback:** If hardware encoding is unavailable (or with `--video cpu`), seamlessly falls back to upstream `gliff-sw` (OpenH264).
-- **Embedded SSH server (`russh`):** Pure Rust, public-key authentication only (`authorized_keys`), running directly in the interactive desktop session — no Windows OpenSSH Server or WSL required.
+- **Embedded SSH server (`russh`) with interactive key approval:** Pure Rust, public-key authentication only (`authorized_keys`), running directly in the interactive desktop session — no Windows OpenSSH Server or WSL required. When a new Linux device connects with an unrecognized SSH key, Windows pops up a native confirmation dialog showing the source IP and SHA-256 fingerprint (defaults to **No**, auto-denies in 45s); click **Yes** to approve and save it permanently (or disable prompts with `--no-prompt-new-keys`).
 - **Full control over Task Manager, UAC & Lock Screen:** Built-in `--install` registers `gliff-win` as a native Windows `SYSTEM` service (`GliffWin`) in `C:\Program Files\gliff-win\`, auto-starting on boot before login and switching automatically between the user desktop and the Windows Secure Desktop (`OpenInputDesktop` / `SetThreadDesktop`).
 - **Effortless multi-monitor & combined desktop support:** Open individual monitors (`winpc`, `2@winpc`, `3@winpc`) in separate Gliff tabs, **or** connect to **`all@winpc`** (`--output all`) to composite every monitor zero-copy on the GPU into one continuous virtual desktop (drag icons and windows seamlessly across monitors!).
 - **Native cursor, input & clipboard:** Hardware cursor shape/position from DXGI, evdev → PS/2 Set 1 scancode keyboard + clamped virtual-desktop absolute pointer via `SendInput`, and lazy bidirectional clipboard (UTF-8 text, PNG images, and files via `CF_HDROP`).
@@ -49,21 +49,25 @@ Captured directly on Windows 11 with both servers running simultaneously (sorted
 
 ## Quick Start
 
-### 1. Install on Windows (recommended: elevated Windows Service)
+### 1. Install on Windows (one-line PowerShell command)
 
-Download or build `gliff-win.exe`, then authorize your Linux SSH public key and install the system service in **one command** (auto-prompts UAC once):
+Run this in PowerShell on your Windows PC (auto-prompts UAC once):
 
 ```powershell
-.\gliff-win.exe --add-key "ssh-ed25519 AAAA... you@linux" --install
+irm https://github.com/avillagran/gliff-win/releases/latest/download/gliff-win.exe -OutFile "$env:TEMP\gliff-win.exe"; & "$env:TEMP\gliff-win.exe" --install
 ```
 
 `--install` automatically:
 - Copies `gliff-win.exe` to `C:\Program Files\gliff-win\gliff-win.exe`
-- Migrates your SSH host key and `authorized_keys` to `C:\ProgramData\gliff-win\`
+- Migrates any existing SSH host key and `authorized_keys` to `C:\ProgramData\gliff-win\`
 - Opens TCP port `2222` in Windows Defender Firewall
 - Registers and starts the **`GliffWin`** Windows Service (`LocalSystem`, `Automatic` start on reboot, full control over Task Manager, elevated apps, UAC prompts, and the Lock Screen, with no console window)
 
-> **Quick foreground test (no elevation):** If you just want to test without installing the service, run `.\gliff-win.exe --add-key "..."` and then `.\gliff-win.exe`. Note that Windows UIPI blocks input to elevated windows (like Task Manager) unless installed as the `GliffWin` service.
+> **Headless / pre-authorized setup:** You can also pre-add keys without interactive prompts using:
+> ```powershell
+> .\gliff-win.exe --add-key "ssh-ed25519 AAAA... you@linux" --install --no-prompt-new-keys
+> ```
+> **Quick foreground test (no elevation):** Run `.\gliff-win.exe` directly from PowerShell. Note that Windows UIPI blocks input to elevated windows (like Task Manager) unless installed as the `GliffWin` service.
 
 To remove the service, firewall rule, and installed binary later:
 
@@ -81,6 +85,8 @@ Host winpc
 ```
 
 ### 3. Connect with [Gliff](https://github.com/omacom/gliff)
+
+On your first connection from a new Linux machine, Windows displays a confirmation dialog showing the client IP and SSH key fingerprint — click **Yes** once to authorize and save it to `C:\ProgramData\gliff-win\authorized_keys`:
 
 ```bash
 # Primary display (DISPLAY1)
@@ -114,6 +120,7 @@ ssh winpc status     # Show server PID, elevation status (SYSTEM), and attached 
 | `--install` | Install/upgrade `gliff-win.exe` to `C:\Program Files\gliff-win\`, add Firewall rule, and start the `GliffWin` `SYSTEM` service (auto-elevates via UAC). |
 | `--uninstall` | Stop and remove the `GliffWin` service, Firewall rule, and installed binary. |
 | `--add-key "<pubkey>"` | Add an OpenSSH public key to `authorized_keys` (can be combined with `--install`). |
+| `--no-prompt-new-keys` | Disable the interactive Windows confirmation prompt for unknown SSH keys (strict `authorized_keys`-only mode). |
 | `--ssh 0.0.0.0:2222` | Embedded SSH server bind address (default `0.0.0.0:2222`). |
 | `--output <name>` | Mirror a specific display (`DISPLAY1`, `2`, `display2`, `m2`, `primary`, `auto`) or `all` for a combined multi-monitor canvas. |
 | `--list-outputs` | Print attached Windows displays and exit. |

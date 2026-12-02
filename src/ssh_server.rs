@@ -9,18 +9,23 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Config as SshConfig, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, SshId};
 use tokio::net::TcpListener;
 
 use crate::capture::{list_monitors, parse_monitor_index};
-use crate::platform::{data_dir, system_data_dir};
+use crate::platform::{self, data_dir, system_data_dir, PromptOutcome};
 use crate::session;
+
+/// How long the interactive Windows approval dialog stays open before auto-denying.
+const KEY_PROMPT_TIMEOUT_SECS: u32 = 45;
+/// Cooldown after a key is denied or times out so retries do not spam popups.
+const KEY_DENY_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Options for running the embedded SSH server.
 #[derive(Debug, Clone)]
@@ -28,6 +33,7 @@ pub struct SshOptions {
     pub listen_addr: String,
     pub host_key_path: PathBuf,
     pub authorized_keys_paths: Vec<PathBuf>,
+    pub prompt_new_keys: bool,
     pub base_session_cfg: session::Config,
 }
 
@@ -157,13 +163,21 @@ pub async fn run(opts: SshOptions) -> Result<()> {
     let host_key = load_or_generate_host_key(&opts.host_key_path)?;
     let initial_keys = load_authorized_keys(&opts.authorized_keys_paths);
     if initial_keys.is_empty() {
-        tracing::warn!(
-            paths = ?opts.authorized_keys_paths,
-            "no authorized SSH public keys found yet! Add your Linux ~/.ssh/id_ed25519.pub with `gliff-win --add-key \"...\"` (keys are reloaded on every connection)."
-        );
+        if opts.prompt_new_keys {
+            tracing::info!(
+                paths = ?opts.authorized_keys_paths,
+                "no authorized SSH public keys yet; incoming new keys will prompt for desktop approval (or pre-add with `gliff-win --add-key \"...\"`)."
+            );
+        } else {
+            tracing::warn!(
+                paths = ?opts.authorized_keys_paths,
+                "no authorized SSH public keys found and --no-prompt-new-keys is set! Add your Linux ~/.ssh/id_ed25519.pub with `gliff-win --add-key \"...\"`."
+            );
+        }
     } else {
         tracing::info!(
             count = initial_keys.len(),
+            prompt_new_keys = opts.prompt_new_keys,
             "loaded authorized SSH public keys"
         );
     }
@@ -196,16 +210,216 @@ pub async fn run(opts: SshOptions) -> Result<()> {
         "gliff-win embedded SSH server listening (connect from Linux with `gliff <host>`)"
     );
 
+    let authorized_keys_paths = Arc::new(opts.authorized_keys_paths);
+    let approval = Arc::new(KeyApprovalGate::new(
+        opts.prompt_new_keys,
+        authorized_keys_paths.clone(),
+    ));
     let mut srv = GliffSshServer {
-        authorized_keys_paths: Arc::new(opts.authorized_keys_paths),
+        authorized_keys_paths,
+        approval,
         base_session_cfg: Arc::new(opts.base_session_cfg),
     };
     srv.run_on_socket(config, &listener).await?;
     Ok(())
 }
 
+/// Coordinates interactive Windows desktop prompts for unknown SSH keys:
+/// - Serializes prompts so concurrent connections never stack multiple dialogs.
+/// - Re-checks `authorized_keys` after acquiring the prompt lock so parallel
+///   tabs using the same newly-approved key succeed immediately.
+/// - Caches denied/timed-out fingerprints for `KEY_DENY_COOLDOWN` to prevent
+///   reconnect loops from spamming dialogs.
+struct KeyApprovalGate {
+    enabled: bool,
+    authorized_keys_paths: Arc<Vec<PathBuf>>,
+    prompt_lock: tokio::sync::Mutex<()>,
+    denied: Mutex<HashMap<String, Instant>>,
+}
+
+impl KeyApprovalGate {
+    fn new(enabled: bool, authorized_keys_paths: Arc<Vec<PathBuf>>) -> Self {
+        Self {
+            enabled,
+            authorized_keys_paths,
+            prompt_lock: tokio::sync::Mutex::new(()),
+            denied: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn fingerprint(key: &PublicKey) -> String {
+        key.fingerprint(HashAlg::Sha256).to_string()
+    }
+
+    fn is_recently_denied(&self, key: &PublicKey) -> bool {
+        let fp = Self::fingerprint(key);
+        let mut map = self.denied.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, until| *until > now);
+        map.contains_key(&fp)
+    }
+
+    fn mark_denied(&self, key: &PublicKey) {
+        let fp = Self::fingerprint(key);
+        let mut map = self.denied.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, until| *until > now);
+        map.insert(fp, now + KEY_DENY_COOLDOWN);
+    }
+
+    fn can_prompt(&self, key: &PublicKey) -> bool {
+        self.enabled && !self.is_recently_denied(key)
+    }
+
+    async fn prompt_and_maybe_save(
+        &self,
+        user: &str,
+        peer_addr: Option<SocketAddr>,
+        public_key: &PublicKey,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        // Only one confirmation dialog at a time across the entire server.
+        let _guard = self.prompt_lock.lock().await;
+
+        // Re-check disk & deny cache in case a parallel connection already resolved this key.
+        if load_authorized_keys(&self.authorized_keys_paths)
+            .iter()
+            .any(|k| k.key_data() == public_key.key_data())
+        {
+            return true;
+        }
+        if self.is_recently_denied(public_key) {
+            return false;
+        }
+
+        let fp = Self::fingerprint(public_key);
+        let alg = public_key.algorithm().to_string();
+        let peer = peer_addr
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let title = "Gliff — New SSH Key Request".to_string();
+        let message = format!(
+            "A remote device wants to connect to this PC via Gliff:\n\n\
+             From:        {peer}\n\
+             User:        {user}\n\
+             Key type:    {alg}\n\
+             Fingerprint: {fp}\n\n\
+             Allow this key and save it to authorized_keys?\n\
+             (Automatically denied in {KEY_PROMPT_TIMEOUT_SECS} seconds)"
+        );
+
+        tracing::info!(
+            %user,
+            %peer,
+            %alg,
+            %fp,
+            "prompting local Windows desktop to approve new SSH key"
+        );
+
+        // Run the blocking Win32 WTSSendMessageW call off the single-threaded Tokio runtime.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if std::thread::Builder::new()
+            .name("gliff-key-prompt".into())
+            .spawn(move || {
+                let outcome = platform::prompt_yes_no(&title, &message, KEY_PROMPT_TIMEOUT_SECS);
+                let _ = tx.send(outcome);
+            })
+            .is_err()
+        {
+            self.mark_denied(public_key);
+            return false;
+        }
+
+        let outcome = rx.await.unwrap_or(PromptOutcome::Unavailable);
+        match outcome {
+            PromptOutcome::Approved => {
+                let comment = format!("gliff-approved@{peer}");
+                match save_approved_key(&self.authorized_keys_paths, public_key, &comment) {
+                    Ok(path) => {
+                        tracing::info!(
+                            %user,
+                            %peer,
+                            %fp,
+                            path = %path.display(),
+                            "new SSH public key approved by user and saved"
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            %user,
+                            %peer,
+                            %fp,
+                            error = %format!("{e:#}"),
+                            "user approved key, but failed to persist authorized_keys (allowing this session anyway)"
+                        );
+                        true
+                    }
+                }
+            }
+            PromptOutcome::Denied => {
+                tracing::warn!(%user, %peer, %fp, "new SSH public key denied by user");
+                self.mark_denied(public_key);
+                false
+            }
+            PromptOutcome::TimedOut => {
+                tracing::warn!(%user, %peer, %fp, "new SSH public key approval timed out");
+                self.mark_denied(public_key);
+                false
+            }
+            PromptOutcome::Unavailable => {
+                tracing::warn!(
+                    %user,
+                    %peer,
+                    %fp,
+                    "new SSH public key rejected (no interactive desktop available for prompt)"
+                );
+                self.mark_denied(public_key);
+                false
+            }
+        }
+    }
+}
+
+/// Format an authenticated `PublicKey` as an OpenSSH `authorized_keys` line
+/// with a sanitized comment (e.g. `ssh-ed25519 AAAA... gliff-approved@192.168.1.10`).
+fn format_authorized_key_line(key: &PublicKey, comment: &str) -> Result<String> {
+    let base = key
+        .to_openssh()
+        .context("encode public key in OpenSSH format")?;
+    let trimmed = base.trim();
+    let clean_comment: String = comment
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    if clean_comment.is_empty() || trimmed.split_whitespace().count() >= 3 {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed} {clean_comment}"))
+    }
+}
+
+/// Persist an approved key to the first writable `authorized_keys` path.
+fn save_approved_key(paths: &[PathBuf], key: &PublicKey, comment: &str) -> Result<PathBuf> {
+    let line = format_authorized_key_line(key, comment)?;
+    let mut last_err = None;
+    for path in paths {
+        match append_key_to_file(path, &line, key) {
+            Ok(saved) => return Ok(saved),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if let Ok(dir) = data_dir() {
+        return append_key_to_file(&dir.join("authorized_keys"), &line, key);
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no writable authorized_keys path")))
+}
+
 struct GliffSshServer {
     authorized_keys_paths: Arc<Vec<PathBuf>>,
+    approval: Arc<KeyApprovalGate>,
     base_session_cfg: Arc<session::Config>,
 }
 
@@ -220,6 +434,9 @@ impl Server for GliffSshServer {
             peer_addr,
             auth_user: None,
             authorized_keys,
+            authorized_keys_paths: self.authorized_keys_paths.clone(),
+            approval: self.approval.clone(),
+            prompted_this_conn: false,
             base_session_cfg: self.base_session_cfg.clone(),
             channels: HashMap::new(),
         }
@@ -234,6 +451,9 @@ struct ClientHandler {
     peer_addr: Option<SocketAddr>,
     auth_user: Option<String>,
     authorized_keys: Vec<PublicKey>,
+    authorized_keys_paths: Arc<Vec<PathBuf>>,
+    approval: Arc<KeyApprovalGate>,
+    prompted_this_conn: bool,
     base_session_cfg: Arc<session::Config>,
     channels: HashMap<ChannelId, Channel<Msg>>,
 }
@@ -256,10 +476,20 @@ impl Handler for ClientHandler {
     ) -> Result<Auth, Self::Error> {
         if self.is_authorized(public_key) {
             tracing::debug!(%user, peer = ?self.peer_addr, "offered key matched");
-            Ok(Auth::Accept)
-        } else {
-            Ok(Auth::reject())
+            return Ok(Auth::Accept);
         }
+        // When interactive key approval is enabled, accept the offer so the client
+        // proves private-key ownership via signature in `auth_publickey` before
+        // any desktop prompt is shown.
+        if !self.prompted_this_conn && self.approval.can_prompt(public_key) {
+            tracing::debug!(
+                %user,
+                peer = ?self.peer_addr,
+                "accepting unknown key offer to verify signature before desktop approval"
+            );
+            return Ok(Auth::Accept);
+        }
+        Ok(Auth::reject())
     }
 
     async fn auth_publickey(
@@ -270,11 +500,33 @@ impl Handler for ClientHandler {
         if self.is_authorized(public_key) {
             tracing::info!(%user, peer = ?self.peer_addr, "SSH public key authenticated");
             self.auth_user = Some(user.to_owned());
-            Ok(Auth::Accept)
-        } else {
-            tracing::warn!(%user, peer = ?self.peer_addr, "SSH public key rejected");
-            Ok(Auth::reject())
+            return Ok(Auth::Accept);
         }
+
+        // Reload in case another connection or `--add-key` authorized this key
+        // since the TCP handshake completed.
+        self.authorized_keys = load_authorized_keys(&self.authorized_keys_paths);
+        if self.is_authorized(public_key) {
+            tracing::info!(%user, peer = ?self.peer_addr, "SSH public key authenticated");
+            self.auth_user = Some(user.to_owned());
+            return Ok(Auth::Accept);
+        }
+
+        if !self.prompted_this_conn && self.approval.can_prompt(public_key) {
+            self.prompted_this_conn = true;
+            if self
+                .approval
+                .prompt_and_maybe_save(user, self.peer_addr, public_key)
+                .await
+            {
+                self.authorized_keys = load_authorized_keys(&self.authorized_keys_paths);
+                self.auth_user = Some(user.to_owned());
+                return Ok(Auth::Accept);
+            }
+        }
+
+        tracing::warn!(%user, peer = ?self.peer_addr, "SSH public key rejected");
+        Ok(Auth::reject())
     }
 
     async fn channel_open_session(
@@ -541,5 +793,50 @@ mod tests {
         assert_eq!(parse_user_output("alice"), None);
         assert_eq!(parse_user_output("admin"), None);
         assert_eq!(parse_user_output("0"), None);
+    }
+
+    #[test]
+    fn formats_and_persists_approved_key_with_dedup() {
+        let priv_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pub_key = priv_key.public_key().clone();
+
+        let line = format_authorized_key_line(&pub_key, "gliff-approved@10.0.0.5\r\n").unwrap();
+        assert!(line.ends_with(" gliff-approved@10.0.0.5"));
+        let reparsed: PublicKey = line.parse().unwrap();
+        assert_eq!(reparsed.key_data(), pub_key.key_data());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "gliff-win-test-authkeys-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let saved1 = save_approved_key(&[tmp.clone()], &pub_key, "gliff-approved@10.0.0.5").unwrap();
+        assert_eq!(saved1, tmp);
+        let saved2 = save_approved_key(&[tmp.clone()], &pub_key, "gliff-approved@10.0.0.5").unwrap();
+        assert_eq!(saved2, tmp);
+
+        let content = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(content.lines().count(), 1);
+        let loaded = load_authorized_keys(&[tmp.clone()]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].key_data(), pub_key.key_data());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn approval_gate_respects_enabled_flag_and_deny_cooldown() {
+        let priv_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pub_key = priv_key.public_key().clone();
+
+        let disabled = KeyApprovalGate::new(false, Arc::new(Vec::new()));
+        assert!(!disabled.can_prompt(&pub_key));
+
+        let enabled = KeyApprovalGate::new(true, Arc::new(Vec::new()));
+        assert!(enabled.can_prompt(&pub_key));
+        enabled.mark_denied(&pub_key);
+        assert!(enabled.is_recently_denied(&pub_key));
+        assert!(!enabled.can_prompt(&pub_key));
     }
 }

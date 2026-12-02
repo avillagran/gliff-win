@@ -57,6 +57,11 @@ struct Cli {
     #[arg(long)]
     add_key: Option<String>,
 
+    /// Disable the interactive Windows desktop prompt for unknown SSH keys
+    /// (require every client key to be pre-added to authorized_keys).
+    #[arg(long)]
+    no_prompt_new_keys: bool,
+
     /// Install and start the elevated `GliffWin` Windows Service (run once as
     /// Administrator so Task Manager, elevated apps, UAC, and boot start work).
     #[arg(long)]
@@ -136,9 +141,11 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    let prompt_new_keys = !cli.no_prompt_new_keys;
+
     if cli.service {
         let dir = cli.data_dir.unwrap_or_else(platform::system_data_dir);
-        return service::run_service(cli.ssh, dir);
+        return service::run_service(cli.ssh, dir, prompt_new_keys);
     }
 
     init_logging(cli.log_file.as_deref());
@@ -152,7 +159,7 @@ fn main() -> Result<()> {
     }
 
     if cli.install {
-        return service::install(&cli.ssh, cli.data_dir.as_deref());
+        return service::install(&cli.ssh, cli.data_dir.as_deref(), prompt_new_keys);
     }
     if cli.uninstall {
         return service::uninstall();
@@ -238,6 +245,7 @@ fn main() -> Result<()> {
         listen_addr: cli.ssh,
         host_key_path,
         authorized_keys_paths,
+        prompt_new_keys,
         base_session_cfg: cfg,
     };
     let rt = tokio::runtime::Builder::new_current_thread()

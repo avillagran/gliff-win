@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 #[cfg(not(windows))]
-pub fn install(_ssh_addr: &str, _data_dir: Option<&Path>) -> Result<()> {
+pub fn install(_ssh_addr: &str, _data_dir: Option<&Path>, _prompt_new_keys: bool) -> Result<()> {
     anyhow::bail!("--install is only supported on Windows")
 }
 
@@ -26,7 +26,7 @@ pub fn uninstall() -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn run_service(_ssh_addr: String, _data_dir: PathBuf) -> Result<()> {
+pub fn run_service(_ssh_addr: String, _data_dir: PathBuf, _prompt_new_keys: bool) -> Result<()> {
     anyhow::bail!("--service is only supported on Windows")
 }
 
@@ -176,6 +176,7 @@ mod win {
     struct ServiceConfig {
         ssh_addr: String,
         data_dir: PathBuf,
+        prompt_new_keys: bool,
     }
 
     static CONFIG: OnceLock<ServiceConfig> = OnceLock::new();
@@ -278,11 +279,14 @@ mod win {
     /// Install (or upgrade) `gliff-win.exe` into `C:\Program Files\gliff-win\`,
     /// configure Windows Firewall, migrate SSH keys to `C:\ProgramData\gliff-win\`,
     /// and register + start the elevated `GliffWin` Windows Service (`AUTO_START`).
-    pub fn install(ssh_addr: &str, data_dir: Option<&Path>) -> Result<()> {
+    pub fn install(ssh_addr: &str, data_dir: Option<&Path>, prompt_new_keys: bool) -> Result<()> {
         if !is_elevated() {
             let mut args = format!("--install --ssh \"{ssh_addr}\"");
             if let Some(d) = data_dir {
                 args.push_str(&format!(" --data-dir \"{}\"", d.display()));
+            }
+            if !prompt_new_keys {
+                args.push_str(" --no-prompt-new-keys");
             }
             return relaunch_elevated(&args);
         }
@@ -345,12 +349,15 @@ mod win {
         ensure_firewall_rule(parse_tcp_port(ssh_addr), &installed_exe);
 
         // 4. Register or update the GliffWin Windows Service (`SERVICE_AUTO_START`).
-        let bin_path = format!(
+        let mut bin_path = format!(
             "\"{}\" --service --ssh \"{}\" --data-dir \"{}\"",
             installed_exe.display(),
             ssh_addr,
             data_dir.display()
         );
+        if !prompt_new_keys {
+            bin_path.push_str(" --no-prompt-new-keys");
+        }
         let bin_path_w = to_wide(&bin_path);
 
         let svc = match existing_svc {
@@ -525,8 +532,12 @@ mod win {
     }
 
     /// Entry point invoked by Windows SCM when started with `--service`.
-    pub fn run_service(ssh_addr: String, data_dir: PathBuf) -> Result<()> {
-        let _ = CONFIG.set(ServiceConfig { ssh_addr, data_dir });
+    pub fn run_service(ssh_addr: String, data_dir: PathBuf, prompt_new_keys: bool) -> Result<()> {
+        let _ = CONFIG.set(ServiceConfig {
+            ssh_addr,
+            data_dir,
+            prompt_new_keys,
+        });
         let mut name_w = to_wide(SERVICE_NAME);
         let table = [
             SERVICE_TABLE_ENTRYW {
@@ -918,13 +929,16 @@ mod win {
 
         let exe = std::env::current_exe().context("resolve current executable path")?;
         let log_file = cfg.data_dir.join("gliff-win.log");
-        let cmdline = format!(
+        let mut cmdline = format!(
             "\"{}\" --ssh \"{}\" --data-dir \"{}\" --log-file \"{}\"",
             exe.display(),
             cfg.ssh_addr,
             cfg.data_dir.display(),
             log_file.display()
         );
+        if !cfg.prompt_new_keys {
+            cmdline.push_str(" --no-prompt-new-keys");
+        }
         let mut cmdline_w = to_wide(&cmdline);
         let mut desktop_w = to_wide(r"winsta0\default");
 
