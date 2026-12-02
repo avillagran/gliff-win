@@ -419,8 +419,8 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.inject(InputCmd::ReleaseAll);
-        drop(self.capturer.take());
-        drop(self.input.take());
+        self.capturer = None;
+        self.input = None;
     }
 }
 

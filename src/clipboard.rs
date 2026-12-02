@@ -4,7 +4,7 @@
 //!
 //! Supported formats:
 //! - UTF-8 text (`text/plain;charset=utf-8`, `text/plain`) <-> `CF_UNICODETEXT`
-//! - PNG images (`image/png`) <-> registered `"PNG"` format and `CF_DIB` fallback
+//! - PNG images (`image/png`) <-> registered `"PNG"` clipboard format
 //! - Files (`text/uri-list`) <-> `CF_HDROP` (using `gliff_transport`'s disk spool)
 
 use std::cell::{Cell, RefCell};
@@ -414,6 +414,7 @@ impl ChunkSink for VecSink {
 }
 
 /// Convert UTF-8 text to Windows UTF-16LE with CRLF line endings + NUL terminator.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn utf8_to_win16(text: &[u8]) -> Vec<u16> {
     let s = String::from_utf8_lossy(text);
     let mut out = Vec::with_capacity(s.len() + 1);
@@ -431,6 +432,7 @@ pub fn utf8_to_win16(text: &[u8]) -> Vec<u16> {
 }
 
 /// Convert Windows UTF-16LE (NUL-terminated) to UTF-8 with LF line endings.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn win16_to_utf8(wide: &[u16]) -> Vec<u8> {
     let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
     let s = String::from_utf16_lossy(&wide[..end]);
@@ -450,8 +452,8 @@ mod win_impl {
     use std::sync::Arc;
 
     use anyhow::{Context, Result};
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::core::w;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
         GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -848,18 +850,22 @@ mod win_impl {
     }
 
     fn put_hglobal(fmt: u32, data: &[u8]) {
-        // SAFETY: Allocating movable HGLOBAL, copying bytes, and handing ownership to Windows clipboard.
+        // SAFETY: Allocating movable HGLOBAL, copying bytes, and handing ownership
+        // to the Windows clipboard (freeing `hmem` if lock or SetClipboardData fails).
         unsafe {
             let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else {
                 return;
             };
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
                 return;
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
             let _ = GlobalUnlock(hmem);
-            let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
+            if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+            }
         }
     }
 
@@ -901,7 +907,7 @@ mod win_impl {
                 mimes.push("image/png".into());
             }
             if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
-                if OpenClipboard(Some(hwnd)).is_ok() {
+                if open_clipboard_retry(hwnd) {
                     if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
                         let hdrop = HDROP(handle.0);
                         let count = DragQueryFileW(hdrop, u32::MAX, None);
@@ -974,9 +980,6 @@ mod win_impl {
             Ok(result)
         }
     }
-
-    #[allow(dead_code)]
-    fn _unused(_: PCWSTR) {}
 }
 
 #[cfg(not(windows))]
@@ -1008,10 +1011,10 @@ mod tests {
 
     #[test]
     fn utf8_win16_roundtrip_normalizes_newlines() {
-        let input = b"hola\nmundo\r\nlinea 3 \xc3\xb1";
+        let input = b"hello\nworld\r\nline 3 \xc3\xb1";
         let w = utf8_to_win16(input);
         assert_eq!(*w.last().unwrap(), 0);
         let back = win16_to_utf8(&w);
-        assert_eq!(back, b"hola\nmundo\nlinea 3 \xc3\xb1");
+        assert_eq!(back, b"hello\nworld\nline 3 \xc3\xb1");
     }
 }

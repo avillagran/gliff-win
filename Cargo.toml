@@ -4,6 +4,8 @@ version = "0.2.2"
 edition = "2021"
 license = "MIT"
 description = "Native Windows server implementing the Gliff remote desktop protocol (4:4:4 GPU + CPU fallback + embedded SSH)"
+repository = "https://github.com/avillagran/gliff-win"
+readme = "README.md"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -18,13 +20,11 @@ gliff-transport = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
 gliff-sw = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
 
 anyhow = "1"
-thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "sync", "time", "io-std", "fs"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-png = "0.17"
 dirs = "6"
 
 # Embedded SSH server (pure Rust + ring, no OpenSSL / no WSL / no Windows OpenSSH required)
@@ -58,4 +58,10 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# Required by the `#[implement(IMFAsyncCallback)]` macro in `src/gpu.rs`.
 windows-core = "0.61"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

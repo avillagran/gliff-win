@@ -1,6 +1,8 @@
 //! Mapping between Linux evdev keycodes/mouse buttons (sent by the Gliff
 //! client) and Windows PS/2 Set 1 scan codes / virtual buttons.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// A Windows keyboard target for `SendInput`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinKey {

@@ -805,20 +805,28 @@ mod tests {
         let reparsed: PublicKey = line.parse().unwrap();
         assert_eq!(reparsed.key_data(), pub_key.key_data());
 
-        let tmp = std::env::temp_dir().join(format!(
-            "gliff-win-test-authkeys-{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("gliff-win-test-authkeys-{}", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
 
-        let saved1 = save_approved_key(&[tmp.clone()], &pub_key, "gliff-approved@10.0.0.5").unwrap();
+        let saved1 = save_approved_key(
+            std::slice::from_ref(&tmp),
+            &pub_key,
+            "gliff-approved@10.0.0.5",
+        )
+        .unwrap();
         assert_eq!(saved1, tmp);
-        let saved2 = save_approved_key(&[tmp.clone()], &pub_key, "gliff-approved@10.0.0.5").unwrap();
+        let saved2 = save_approved_key(
+            std::slice::from_ref(&tmp),
+            &pub_key,
+            "gliff-approved@10.0.0.5",
+        )
+        .unwrap();
         assert_eq!(saved2, tmp);
 
         let content = std::fs::read_to_string(&tmp).unwrap();
         assert_eq!(content.lines().count(), 1);
-        let loaded = load_authorized_keys(&[tmp.clone()]);
+        let loaded = load_authorized_keys(std::slice::from_ref(&tmp));
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].key_data(), pub_key.key_data());
 

@@ -85,6 +85,7 @@ pub struct BgraImage {
 }
 
 /// Events produced by the display capture thread.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum CaptureEvent {
     Frame(crate::capture::CapturedFrame),
     CursorShape {
@@ -107,6 +108,7 @@ pub enum CaptureEvent {
 }
 
 /// Commands sent from the session loop to the input injector.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum InputCmd {
     SetMonitor(MonitorInfo),
@@ -132,6 +134,7 @@ pub enum InputCmd {
 }
 
 /// Clipboard events coming from the local Windows clipboard listener.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 pub enum LocalClipboardEvent {
     /// Local Windows clipboard contents changed.
@@ -350,6 +353,7 @@ pub fn is_elevated() -> bool {
 }
 
 /// Outcome of an interactive Windows desktop Yes/No confirmation dialog.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptOutcome {
     /// The local Windows user explicitly clicked Yes.

@@ -421,7 +421,10 @@ mod win {
         match &res {
             Ok(()) => append_install_log(
                 &data_dir,
-                &format!("completed --install v{} successfully", env!("CARGO_PKG_VERSION")),
+                &format!(
+                    "completed --install v{} successfully",
+                    env!("CARGO_PKG_VERSION")
+                ),
             ),
             Err(e) => append_install_log(&data_dir, &format!("--install failed: {e:#}")),
         }
@@ -445,7 +448,11 @@ mod win {
             }
             let _ = std::fs::remove_file(&staged_exe);
             std::fs::copy(&current_exe, &staged_exe).with_context(|| {
-                format!("stage {} to {}", current_exe.display(), staged_exe.display())
+                format!(
+                    "stage {} to {}",
+                    current_exe.display(),
+                    staged_exe.display()
+                )
             })?;
         }
 
@@ -1158,10 +1165,7 @@ mod tests {
 
     #[test]
     fn atomic_replace_handles_fresh_upgrade_and_rollback() {
-        let dir = std::env::temp_dir().join(format!(
-            "gliff-win-svc-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("gliff-win-svc-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
