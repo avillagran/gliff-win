@@ -1,6 +1,6 @@
 [package]
 name = "gliff-win"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 description = "Native Windows server implementing the Gliff remote desktop protocol (4:4:4 GPU + CPU fallback + embedded SSH)"

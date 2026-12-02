@@ -740,63 +740,6 @@ mod win {
             .with_context(|| format!("DuplicateOutput failed for {}", monitor.name))
     }
 
-    #[derive(Default)]
-    struct ControlState {
-        frame_requested: bool,
-        recapture: bool,
-        wake_active: bool,
-        stop: bool,
-    }
-
-    #[derive(Default)]
-    struct Control {
-        state: Mutex<ControlState>,
-        cv: Condvar,
-    }
-
-    impl Control {
-        fn lock(&self) -> MutexGuard<'_, ControlState> {
-            self.state.lock().unwrap_or_else(|e| e.into_inner())
-        }
-
-        /// Block until a frame is wanted or stop is requested; returns
-        /// `(frame_requested, recapture)` or `None` on stop.
-        fn wait_for_demand(&self) -> Option<(bool, bool)> {
-            let guard = self.lock();
-            let st = self
-                .cv
-                .wait_while(guard, |s| !s.stop && !s.frame_requested && !s.recapture)
-                .unwrap_or_else(|e| e.into_inner());
-            (!st.stop).then_some((st.frame_requested, st.recapture))
-        }
-
-        /// Sleep up to `d`; returns `(stopped, woken_by_activity)`.
-        fn sleep_idle(&self, d: Duration) -> (bool, bool) {
-            let guard = self.lock();
-            let (mut st, _) = self
-                .cv
-                .wait_timeout_while(guard, d, |s| !s.stop && !s.recapture && !s.wake_active)
-                .unwrap_or_else(|e| e.into_inner());
-            let active = st.wake_active || st.recapture;
-            st.wake_active = false;
-            (st.stop, active)
-        }
-
-        /// Sleep up to `d`; returns `true` when stop was requested.
-        fn sleep(&self, d: Duration) -> bool {
-            let guard = self.lock();
-            let (st, _) = self
-                .cv
-                .wait_timeout_while(guard, d, |s| !s.stop)
-                .unwrap_or_else(|e| e.into_inner());
-            st.stop
-        }
-
-        fn clear_recapture(&self) {
-            self.lock().recapture = false;
-        }
-    }
-
     enum FeedEvent {
         Frame(Arc<PooledTexture>),
         CursorShape {
@@ -816,6 +759,7 @@ mod win {
         Error(String),
     }
 
+    #[derive(Clone)]
     enum SubSink {
         Direct {
             tx: UnboundedSender<CaptureEvent>,
@@ -823,8 +767,15 @@ mod win {
         },
         Composite {
             output_idx: usize,
-            tx: std::sync::mpsc::Sender<(usize, FeedEvent)>,
+            tx: std::sync::mpsc::Sender<CompositeMsg>,
         },
+    }
+
+    enum CompositeMsg {
+        RequestFrame,
+        Recapture,
+        Feed { output_idx: usize, ev: FeedEvent },
+        Stop,
     }
 
     impl SubSink {
@@ -836,9 +787,12 @@ mod win {
                         device: device.clone(),
                     }))
                     .is_ok(),
-                SubSink::Composite { output_idx, tx } => {
-                    tx.send((*output_idx, FeedEvent::Frame(tex))).is_ok()
-                }
+                SubSink::Composite { output_idx, tx } => tx
+                    .send(CompositeMsg::Feed {
+                        output_idx: *output_idx,
+                        ev: FeedEvent::Frame(tex),
+                    })
+                    .is_ok(),
             }
         }
 
@@ -889,37 +843,46 @@ mod win {
                         argb,
                     },
                 ) => tx
-                    .send((
-                        *output_idx,
-                        FeedEvent::CursorShape {
+                    .send(CompositeMsg::Feed {
+                        output_idx: *output_idx,
+                        ev: FeedEvent::CursorShape {
                             width: *width,
                             height: *height,
                             hot_x: *hot_x,
                             hot_y: *hot_y,
                             argb: argb.clone(),
                         },
-                    ))
+                    })
                     .is_ok(),
                 (SubSink::Composite { output_idx, tx }, FeedEvent::CursorPos { x, y, visible }) => {
-                    tx.send((
-                        *output_idx,
-                        FeedEvent::CursorPos {
+                    tx.send(CompositeMsg::Feed {
+                        output_idx: *output_idx,
+                        ev: FeedEvent::CursorPos {
                             x: *x,
                             y: *y,
                             visible: *visible,
                         },
-                    ))
+                    })
                     .is_ok()
                 }
                 (SubSink::Composite { output_idx, tx }, FeedEvent::MonitorChanged(m)) => tx
-                    .send((*output_idx, FeedEvent::MonitorChanged(m.clone())))
+                    .send(CompositeMsg::Feed {
+                        output_idx: *output_idx,
+                        ev: FeedEvent::MonitorChanged(m.clone()),
+                    })
                     .is_ok(),
-                (SubSink::Composite { output_idx, tx }, FeedEvent::Stopped) => {
-                    tx.send((*output_idx, FeedEvent::Stopped)).is_ok()
-                }
-                (SubSink::Composite { output_idx, tx }, FeedEvent::Error(e)) => {
-                    tx.send((*output_idx, FeedEvent::Error(e.clone()))).is_ok()
-                }
+                (SubSink::Composite { output_idx, tx }, FeedEvent::Stopped) => tx
+                    .send(CompositeMsg::Feed {
+                        output_idx: *output_idx,
+                        ev: FeedEvent::Stopped,
+                    })
+                    .is_ok(),
+                (SubSink::Composite { output_idx, tx }, FeedEvent::Error(e)) => tx
+                    .send(CompositeMsg::Feed {
+                        output_idx: *output_idx,
+                        ev: FeedEvent::Error(e.clone()),
+                    })
+                    .is_ok(),
                 (SubSink::Composite { .. }, FeedEvent::Frame(_)) => true,
             }
         }
@@ -932,6 +895,73 @@ mod win {
         seen_frame: bool,
     }
 
+    #[derive(Default)]
+    struct FeedState {
+        subs: Vec<Subscriber>,
+        last: Option<Arc<PooledTexture>>,
+        recapture: bool,
+        wake_active: bool,
+        stop: bool,
+    }
+
+    impl FeedState {
+        fn has_demand(&self) -> bool {
+            self.recapture || self.subs.iter().any(|s| s.wants_frame)
+        }
+    }
+
+    /// Single-lock demand + subscriber state for a shared capture feed.
+    /// Keeping `subs`, `last`, and control flags under one mutex prevents any
+    /// lost-wakeup race between `broadcast_frame` and `request_frame`.
+    #[derive(Default)]
+    struct FeedShared {
+        state: Mutex<FeedState>,
+        cv: Condvar,
+    }
+
+    impl FeedShared {
+        fn lock(&self) -> MutexGuard<'_, FeedState> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Block until at least one subscriber wants a frame (or recapture/stop);
+        /// returns `Some(recapture)` or `None` on stop.
+        fn wait_for_demand(&self) -> Option<bool> {
+            let guard = self.lock();
+            let st = self
+                .cv
+                .wait_while(guard, |s| !s.stop && !s.has_demand())
+                .unwrap_or_else(|e| e.into_inner());
+            (!st.stop).then_some(st.recapture)
+        }
+
+        /// Sleep up to `d`; returns `(stopped, woken_by_activity)`.
+        fn sleep_idle(&self, d: Duration) -> (bool, bool) {
+            let guard = self.lock();
+            let (mut st, _) = self
+                .cv
+                .wait_timeout_while(guard, d, |s| !s.stop && !s.recapture && !s.wake_active)
+                .unwrap_or_else(|e| e.into_inner());
+            let active = st.wake_active || st.recapture;
+            st.wake_active = false;
+            (st.stop, active)
+        }
+
+        /// Sleep up to `d`; returns `true` when stop was requested.
+        fn sleep(&self, d: Duration) -> bool {
+            let guard = self.lock();
+            let (st, _) = self
+                .cv
+                .wait_timeout_while(guard, d, |s| !s.stop)
+                .unwrap_or_else(|e| e.into_inner());
+            st.stop
+        }
+
+        fn clear_recapture(&self) {
+            self.lock().recapture = false;
+        }
+    }
+
     type FeedMap = HashMap<(u32, u32), Weak<SharedFeed>>;
     static NEXT_SUB_ID: AtomicU64 = AtomicU64::new(1);
     static SHARED_FEEDS: OnceLock<Mutex<FeedMap>> = OnceLock::new();
@@ -942,9 +972,7 @@ mod win {
     /// `all@winpc`, or two Linux clients at once) without hitting Windows'
     /// one-duplication-per-output-per-process limit (`E_INVALIDARG`).
     struct SharedFeed {
-        control: Arc<Control>,
-        subs: Arc<Mutex<Vec<Subscriber>>>,
-        last: Arc<Mutex<Option<Arc<PooledTexture>>>>,
+        shared: Arc<FeedShared>,
         thread: Mutex<Option<JoinHandle<()>>>,
     }
 
@@ -963,32 +991,17 @@ mod win {
                 }
             }
 
-            let control = Arc::new(Control::default());
-            let subs = Arc::new(Mutex::new(Vec::new()));
-            let last = Arc::new(Mutex::new(None));
+            let shared = Arc::new(FeedShared::default());
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-            let thread_control = Arc::clone(&control);
-            let thread_subs = Arc::clone(&subs);
-            let thread_last = Arc::clone(&last);
+            let thread_shared = Arc::clone(&shared);
             let thread = std::thread::Builder::new()
                 .name(format!("gliff-cap-{}", monitor.name))
-                .spawn(move || {
-                    feed_thread(
-                        device,
-                        monitor,
-                        thread_subs,
-                        thread_last,
-                        thread_control,
-                        ready_tx,
-                    )
-                })
+                .spawn(move || feed_thread(device, monitor, thread_shared, ready_tx))
                 .context("failed to spawn shared capture thread")?;
             match ready_rx.recv() {
                 Ok(Ok(())) => {
                     let feed = Arc::new(Self {
-                        control,
-                        subs,
-                        last,
+                        shared,
                         thread: Mutex::new(Some(thread)),
                     });
                     map.insert(key, Arc::downgrade(&feed));
@@ -1013,51 +1026,55 @@ mod win {
                 .is_some_and(|t| !t.is_finished())
         }
 
+        fn last_frame(&self) -> Option<Arc<PooledTexture>> {
+            self.shared.lock().last.clone()
+        }
+
         fn subscribe(&self, sink: SubSink) -> u64 {
             let id = NEXT_SUB_ID.fetch_add(1, Ordering::Relaxed);
-            self.subs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Subscriber {
-                    id,
-                    sink,
-                    wants_frame: false,
-                    seen_frame: false,
-                });
+            self.shared.lock().subs.push(Subscriber {
+                id,
+                sink,
+                wants_frame: false,
+                seen_frame: false,
+            });
             id
         }
 
         fn unsubscribe(&self, id: u64) {
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-            subs.retain(|s| s.id != id);
-            let any_want = subs.iter().any(|s| s.wants_frame);
-            drop(subs);
-            if !any_want {
-                self.control.lock().frame_requested = false;
-            }
+            self.shared.lock().subs.retain(|s| s.id != id);
         }
 
         fn request_frame(&self, id: u64) -> Result<()> {
             if !self.is_running() {
                 bail!("capture thread has stopped");
             }
-            let cached = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            {
-                let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sub) = subs.iter_mut().find(|s| s.id == id) {
+            let immediate = {
+                let mut st = self.shared.lock();
+                let cached = st.last.clone();
+                if let Some(sub) = st.subs.iter_mut().find(|s| s.id == id) {
                     if !sub.seen_frame {
                         if let Some(tex) = cached {
                             sub.seen_frame = true;
                             sub.wants_frame = false;
-                            let _ = sub.sink.send_frame(tex);
-                            return Ok(());
+                            Some((sub.sink.clone(), tex))
+                        } else {
+                            sub.wants_frame = true;
+                            self.shared.cv.notify_all();
+                            None
                         }
+                    } else {
+                        sub.wants_frame = true;
+                        self.shared.cv.notify_all();
+                        None
                     }
-                    sub.wants_frame = true;
+                } else {
+                    None
                 }
+            };
+            if let Some((sink, tex)) = immediate {
+                let _ = sink.send_frame(tex);
             }
-            self.control.lock().frame_requested = true;
-            self.control.cv.notify_all();
             Ok(())
         }
 
@@ -1065,63 +1082,58 @@ mod win {
             if !self.is_running() {
                 bail!("capture thread has stopped");
             }
-            if let Some(cached) = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sub) = subs.iter_mut().find(|s| s.id == id) {
-                    sub.wants_frame = false;
-                    let _ = sub.sink.send_frame(cached);
-                    return Ok(());
+            let immediate = {
+                let mut st = self.shared.lock();
+                let cached = st.last.clone();
+                if let Some(sub) = st.subs.iter_mut().find(|s| s.id == id) {
+                    if let Some(tex) = cached {
+                        sub.seen_frame = true;
+                        sub.wants_frame = false;
+                        Some((sub.sink.clone(), tex))
+                    } else {
+                        sub.wants_frame = true;
+                        st.recapture = true;
+                        self.shared.cv.notify_all();
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some((sink, tex)) = immediate {
+                let _ = sink.send_frame(tex);
             }
-            {
-                let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sub) = subs.iter_mut().find(|s| s.id == id) {
-                    sub.wants_frame = true;
-                }
-            }
-            {
-                let mut st = self.control.lock();
-                st.frame_requested = true;
-                st.recapture = true;
-            }
-            self.control.cv.notify_all();
             Ok(())
         }
 
         fn notify_activity(&self) {
-            let mut st = self.control.lock();
+            let mut st = self.shared.lock();
             if !st.wake_active {
                 st.wake_active = true;
-                self.control.cv.notify_all();
+                self.shared.cv.notify_all();
             }
         }
     }
 
     impl Drop for SharedFeed {
         fn drop(&mut self) {
-            self.control.lock().stop = true;
-            self.control.cv.notify_all();
+            self.shared.lock().stop = true;
+            self.shared.cv.notify_all();
             if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = thread.join();
             }
         }
     }
 
-    enum CompositeCmd {
-        RequestFrame,
-        Recapture,
-        Stop,
-    }
-
     struct CompositeHandle {
         feeds: Vec<(Arc<SharedFeed>, u64)>,
-        cmd_tx: std::sync::mpsc::Sender<CompositeCmd>,
+        msg_tx: std::sync::mpsc::Sender<CompositeMsg>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl Drop for CompositeHandle {
         fn drop(&mut self) {
-            let _ = self.cmd_tx.send(CompositeCmd::Stop);
+            let _ = self.msg_tx.send(CompositeMsg::Stop);
             for (feed, id) in &self.feeds {
                 feed.unsubscribe(*id);
             }
@@ -1166,18 +1178,16 @@ mod win {
         ) -> Result<Self> {
             let monitors = list_monitors()?;
             let (bounds, outputs) = super::composite_monitor(&monitors)?;
-            let (ev_tx, ev_rx) = std::sync::mpsc::channel::<(usize, FeedEvent)>();
-            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<CompositeCmd>();
+            let (msg_tx, msg_rx) = std::sync::mpsc::channel::<CompositeMsg>();
             let mut feeds = Vec::with_capacity(outputs.len());
             for (idx, m) in outputs.iter().enumerate() {
                 let feed = SharedFeed::get_or_start(device.clone(), m.clone())?;
                 let sub_id = feed.subscribe(SubSink::Composite {
                     output_idx: idx,
-                    tx: ev_tx.clone(),
+                    tx: msg_tx.clone(),
                 });
                 feeds.push((feed, sub_id));
             }
-            drop(ev_tx);
 
             let canvas = create_black_canvas(device.device(), bounds.width, bounds.height)?;
             let worker_feeds: Vec<(Arc<SharedFeed>, u64, MonitorInfo)> = feeds
@@ -1194,15 +1204,13 @@ mod win {
             );
             let thread = std::thread::Builder::new()
                 .name("gliff-composite".into())
-                .spawn(move || {
-                    composite_thread(device, bounds, canvas, worker_feeds, ev_rx, cmd_rx, tx)
-                })
+                .spawn(move || composite_thread(device, bounds, canvas, worker_feeds, msg_rx, tx))
                 .context("failed to spawn composite thread")?;
 
             Ok(Self {
                 inner: CapturerInner::Composite(CompositeHandle {
                     feeds,
-                    cmd_tx,
+                    msg_tx,
                     thread: Some(thread),
                 }),
             })
@@ -1212,15 +1220,10 @@ mod win {
         pub fn request_frame(&self) -> Result<()> {
             match &self.inner {
                 CapturerInner::Single { feed, sub_id } => feed.request_frame(*sub_id),
-                CapturerInner::Composite(c) => {
-                    c.cmd_tx
-                        .send(CompositeCmd::RequestFrame)
-                        .map_err(|_| anyhow!("composite thread has stopped"))?;
-                    for (feed, id) in &c.feeds {
-                        let _ = feed.request_frame(*id);
-                    }
-                    Ok(())
-                }
+                CapturerInner::Composite(c) => c
+                    .msg_tx
+                    .send(CompositeMsg::RequestFrame)
+                    .map_err(|_| anyhow!("composite thread has stopped")),
             }
         }
 
@@ -1229,15 +1232,10 @@ mod win {
         pub fn recapture(&self) -> Result<()> {
             match &self.inner {
                 CapturerInner::Single { feed, sub_id } => feed.recapture(*sub_id),
-                CapturerInner::Composite(c) => {
-                    c.cmd_tx
-                        .send(CompositeCmd::Recapture)
-                        .map_err(|_| anyhow!("composite thread has stopped"))?;
-                    for (feed, id) in &c.feeds {
-                        let _ = feed.recapture(*id);
-                    }
-                    Ok(())
-                }
+                CapturerInner::Composite(c) => c
+                    .msg_tx
+                    .send(CompositeMsg::Recapture)
+                    .map_err(|_| anyhow!("composite thread has stopped")),
             }
         }
 
@@ -1268,8 +1266,7 @@ mod win {
         bounds: MonitorInfo,
         canvas: ID3D11Texture2D,
         feeds: Vec<(Arc<SharedFeed>, u64, MonitorInfo)>,
-        ev_rx: std::sync::mpsc::Receiver<(usize, FeedEvent)>,
-        cmd_rx: std::sync::mpsc::Receiver<CompositeCmd>,
+        msg_rx: std::sync::mpsc::Receiver<CompositeMsg>,
         tx: UnboundedSender<CaptureEvent>,
     ) {
         let mut pool = Arc::new(TexturePool::new(
@@ -1280,10 +1277,9 @@ mod win {
         let mut has_output_frame = vec![false; feeds.len()];
         let mut last_composite: Option<Arc<PooledTexture>> = None;
         let mut wants_frame = false;
+        let mut canvas_dirty = false;
         let mut seeded_initial = false;
 
-        // Seed from any feed that already has a live cached GPU texture (e.g. DISPLAY1
-        // already open in another tab), and populate remaining static outputs via GDI.
         let blit_to_canvas = |src: &ID3D11Texture2D, mon: &MonitorInfo| {
             let dst_x = (mon.origin_x - bounds.origin_x).max(0) as u32;
             let dst_y = (mon.origin_y - bounds.origin_y).max(0) as u32;
@@ -1332,7 +1328,8 @@ mod win {
 
         let emit_canvas = |pool: &mut Arc<TexturePool>,
                            last: &mut Option<Arc<PooledTexture>>,
-                           wants: &mut bool|
+                           wants: &mut bool,
+                           dirty: &mut bool|
          -> bool {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: bounds.width,
@@ -1365,6 +1362,7 @@ mod win {
             });
             *last = Some(Arc::clone(&tex));
             *wants = false;
+            *dirty = false;
             tx.send(CaptureEvent::Frame(CapturedFrame {
                 tex,
                 device: device.clone(),
@@ -1372,126 +1370,145 @@ mod win {
             .is_ok()
         };
 
-        loop {
-            // Drain pending commands from the session.
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    CompositeCmd::Stop => {
-                        let _ = tx.send(CaptureEvent::Stopped);
-                        return;
+        let request_all_feeds = || -> bool {
+            let mut any_ok = false;
+            for (feed, id, _) in &feeds {
+                if feed.request_frame(*id).is_ok() {
+                    any_ok = true;
+                }
+            }
+            any_ok
+        };
+
+        // Block on one unified message channel (commands + feed events): 0% CPU
+        // when idle, 0 ms wakeup latency, and zero command/event ordering races.
+        while let Ok(first) = msg_rx.recv() {
+            let mut stop = false;
+            let mut recapture_now = false;
+            let mut process = |msg: CompositeMsg| -> bool {
+                match msg {
+                    CompositeMsg::Stop => {
+                        stop = true;
+                        false
                     }
-                    CompositeCmd::RequestFrame => {
+                    CompositeMsg::RequestFrame => {
                         wants_frame = true;
                         if !seeded_initial {
                             seeded_initial = true;
                             for (idx, (feed, _, mon)) in feeds.iter().enumerate() {
-                                if let Some(cached) =
-                                    feed.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                                {
+                                if let Some(cached) = feed.last_frame() {
                                     blit_to_canvas(&cached.texture, mon);
                                     has_output_frame[idx] = true;
+                                    canvas_dirty = true;
                                 }
                             }
-                            if (snapshot_missing(&mut has_output_frame)
-                                || has_output_frame.iter().any(|&v| v))
-                                && !emit_canvas(&mut pool, &mut last_composite, &mut wants_frame)
-                            {
-                                return;
+                            if snapshot_missing(&mut has_output_frame) {
+                                canvas_dirty = true;
                             }
                         }
-                    }
-                    CompositeCmd::Recapture => {
-                        wants_frame = true;
-                        let filled = snapshot_missing(&mut has_output_frame);
-                        if filled {
-                            if !emit_canvas(&mut pool, &mut last_composite, &mut wants_frame) {
-                                return;
-                            }
-                        } else if let Some(last) = last_composite.clone() {
-                            wants_frame = false;
-                            if tx
-                                .send(CaptureEvent::Frame(CapturedFrame {
-                                    tex: last,
-                                    device: device.clone(),
-                                }))
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if tx.is_closed() {
-                return;
-            }
-
-            // Wait for any feed event (with a short timeout so commands are responsive).
-            let first = match ev_rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(ev) => ev,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-
-            let mut updated_any = false;
-            let mut handle_ev = |idx: usize, ev: FeedEvent| -> bool {
-                let mon = &feeds[idx].2;
-                match ev {
-                    FeedEvent::Frame(tex) => {
-                        blit_to_canvas(&tex.texture, mon);
-                        has_output_frame[idx] = true;
-                        updated_any = true;
                         true
                     }
-                    FeedEvent::CursorShape {
-                        width,
-                        height,
-                        hot_x,
-                        hot_y,
-                        argb,
-                    } => tx
-                        .send(CaptureEvent::CursorShape {
-                            width,
-                            height,
-                            hot_x,
-                            hot_y,
-                            argb,
-                        })
-                        .is_ok(),
-                    FeedEvent::CursorPos { x, y, visible } => {
-                        if visible {
-                            let scale = f64::from(mon.scale.max(0.5));
-                            let gx = f64::from(mon.origin_x - bounds.origin_x) + x * scale;
-                            let gy = f64::from(mon.origin_y - bounds.origin_y) + y * scale;
-                            tx.send(CaptureEvent::CursorPos {
-                                x: gx,
-                                y: gy,
-                                visible: true,
-                            })
-                            .is_ok()
-                        } else {
-                            true
+                    CompositeMsg::Recapture => {
+                        wants_frame = true;
+                        recapture_now = true;
+                        if snapshot_missing(&mut has_output_frame) {
+                            canvas_dirty = true;
+                        }
+                        true
+                    }
+                    CompositeMsg::Feed { output_idx, ev } => {
+                        let mon = &feeds[output_idx].2;
+                        match ev {
+                            FeedEvent::Frame(tex) => {
+                                blit_to_canvas(&tex.texture, mon);
+                                has_output_frame[output_idx] = true;
+                                canvas_dirty = true;
+                                true
+                            }
+                            FeedEvent::CursorShape {
+                                width,
+                                height,
+                                hot_x,
+                                hot_y,
+                                argb,
+                            } => tx
+                                .send(CaptureEvent::CursorShape {
+                                    width,
+                                    height,
+                                    hot_x,
+                                    hot_y,
+                                    argb,
+                                })
+                                .is_ok(),
+                            FeedEvent::CursorPos { x, y, visible } => {
+                                if visible {
+                                    let scale = f64::from(mon.scale.max(0.5));
+                                    let gx = f64::from(mon.origin_x - bounds.origin_x) + x * scale;
+                                    let gy = f64::from(mon.origin_y - bounds.origin_y) + y * scale;
+                                    tx.send(CaptureEvent::CursorPos {
+                                        x: gx,
+                                        y: gy,
+                                        visible: true,
+                                    })
+                                    .is_ok()
+                                } else {
+                                    true
+                                }
+                            }
+                            FeedEvent::MonitorChanged(_) => true,
+                            FeedEvent::Error(e) => {
+                                let _ = tx.send(CaptureEvent::Error(e));
+                                false
+                            }
+                            FeedEvent::Stopped => false,
                         }
                     }
-                    FeedEvent::MonitorChanged(_) => true,
-                    FeedEvent::Stopped | FeedEvent::Error(_) => true,
                 }
             };
 
-            if !handle_ev(first.0, first.1) {
-                return;
+            if !process(first) {
+                break;
             }
-            while let Ok((idx, ev)) = ev_rx.try_recv() {
-                if !handle_ev(idx, ev) {
-                    return;
+            while let Ok(msg) = msg_rx.try_recv() {
+                if !process(msg) {
+                    stop = true;
+                    break;
                 }
             }
-            if updated_any
-                && wants_frame
-                && !emit_canvas(&mut pool, &mut last_composite, &mut wants_frame)
-            {
-                return;
+            if stop || tx.is_closed() {
+                break;
+            }
+
+            if wants_frame {
+                if canvas_dirty {
+                    if !emit_canvas(
+                        &mut pool,
+                        &mut last_composite,
+                        &mut wants_frame,
+                        &mut canvas_dirty,
+                    ) {
+                        break;
+                    }
+                } else if recapture_now {
+                    if let Some(last) = last_composite.clone() {
+                        wants_frame = false;
+                        if tx
+                            .send(CaptureEvent::Frame(CapturedFrame {
+                                tex: last,
+                                device: device.clone(),
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        for (feed, id, _) in &feeds {
+                            let _ = feed.recapture(*id);
+                        }
+                    }
+                } else if !request_all_feeds() {
+                    break;
+                }
             }
         }
         let _ = tx.send(CaptureEvent::Stopped);
@@ -1533,22 +1550,14 @@ mod win {
     fn feed_thread(
         device: SharedDevice,
         monitor: MonitorInfo,
-        subs: Arc<Mutex<Vec<Subscriber>>>,
-        last_shared: Arc<Mutex<Option<Arc<PooledTexture>>>>,
-        control: Arc<Control>,
+        shared: Arc<FeedShared>,
         ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
     ) {
         // SAFETY: called once at the start of this thread; balanced by
         // CoUninitialize below only when it succeeded.
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
 
-        match FeedWorker::new(
-            device,
-            monitor,
-            Arc::clone(&subs),
-            last_shared,
-            Arc::clone(&control),
-        ) {
+        match FeedWorker::new(device, monitor, shared) {
             Ok(mut worker) => {
                 let _ = ready_tx.send(Ok(()));
                 drop(ready_tx);
@@ -1574,9 +1583,7 @@ mod win {
     struct FeedWorker {
         device: SharedDevice,
         monitor: MonitorInfo,
-        subs: Arc<Mutex<Vec<Subscriber>>>,
-        last_shared: Arc<Mutex<Option<Arc<PooledTexture>>>>,
-        control: Arc<Control>,
+        shared: Arc<FeedShared>,
         dupl: Option<IDXGIOutputDuplication>,
         pool: Arc<TexturePool>,
         last: Option<Arc<PooledTexture>>,
@@ -1587,9 +1594,7 @@ mod win {
         fn new(
             device: SharedDevice,
             monitor: MonitorInfo,
-            subs: Arc<Mutex<Vec<Subscriber>>>,
-            last_shared: Arc<Mutex<Option<Arc<PooledTexture>>>>,
-            control: Arc<Control>,
+            shared: Arc<FeedShared>,
         ) -> Result<Self> {
             let dupl = open_duplication(&device, &monitor)?;
             tracing::info!(
@@ -1607,9 +1612,7 @@ mod win {
             Ok(Self {
                 device,
                 monitor,
-                subs,
-                last_shared,
-                control,
+                shared,
                 dupl: Some(dupl),
                 pool,
                 last: None,
@@ -1618,35 +1621,57 @@ mod win {
         }
 
         fn broadcast_event(&self, ev: &FeedEvent) {
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-            subs.retain(|s| s.sink.send_event(ev));
+            let targets: Vec<(u64, SubSink)> = {
+                let st = self.shared.lock();
+                st.subs.iter().map(|s| (s.id, s.sink.clone())).collect()
+            };
+            let mut dead = Vec::new();
+            for (id, sink) in targets {
+                if !sink.send_event(ev) {
+                    dead.push(id);
+                }
+            }
+            if !dead.is_empty() {
+                self.shared.lock().subs.retain(|s| !dead.contains(&s.id));
+            }
         }
 
         fn broadcast_frame(&mut self, tex: Arc<PooledTexture>) {
             self.last = Some(Arc::clone(&tex));
-            *self.last_shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&tex));
-            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-            subs.retain_mut(|s| {
-                if s.wants_frame {
-                    s.wants_frame = false;
-                    s.seen_frame = true;
-                    s.sink.send_frame(Arc::clone(&tex))
-                } else {
-                    true
+            // Atomically snapshot waiting subscribers, clear their demand flag,
+            // update `last`, and drop the single shared lock BEFORE sending so
+            // any immediate `request_frame()` from a waking session thread is
+            // guaranteed to be seen by the next `wait_for_demand()`.
+            let targets: Vec<(u64, SubSink)> = {
+                let mut st = self.shared.lock();
+                st.last = Some(Arc::clone(&tex));
+                st.recapture = false;
+                let mut out = Vec::new();
+                for s in &mut st.subs {
+                    if s.wants_frame {
+                        s.wants_frame = false;
+                        s.seen_frame = true;
+                        out.push((s.id, s.sink.clone()));
+                    }
                 }
-            });
-            let any_want = subs.iter().any(|s| s.wants_frame);
-            drop(subs);
-            let mut st = self.control.lock();
-            st.frame_requested = any_want;
-            st.recapture = false;
+                out
+            };
+            let mut dead = Vec::new();
+            for (id, sink) in targets {
+                if !sink.send_frame(Arc::clone(&tex)) {
+                    dead.push(id);
+                }
+            }
+            if !dead.is_empty() {
+                self.shared.lock().subs.retain(|s| !dead.contains(&s.id));
+            }
         }
 
         fn run(&mut self) -> Result<()> {
             let mut idle_streak: u32 = 0;
             let mut first_frame_wait_start = Instant::now();
             loop {
-                let Some((_frame_requested, recapture)) = self.control.wait_for_demand() else {
+                let Some(recapture) = self.shared.wait_for_demand() else {
                     return Ok(());
                 };
                 let Some(dupl) = self.dupl.clone() else {
@@ -1685,10 +1710,10 @@ mod win {
                                 continue;
                             }
                         }
-                        self.control.clear_recapture();
+                        self.shared.clear_recapture();
                         let interval = idle_poll_interval(idle_streak);
                         idle_streak = idle_streak.saturating_add(1);
-                        let (stopped, active) = self.control.sleep_idle(interval);
+                        let (stopped, active) = self.shared.sleep_idle(interval);
                         if stopped {
                             return Ok(());
                         }
@@ -1742,9 +1767,13 @@ mod win {
                 }
 
                 let mut copy_error = None;
+                // Do NOT require `TotalMetadataBufferSize > 0`: Windows 11 DWM
+                // flip-model / MPO surfaces (browsers, terminals, Electron apps)
+                // can deliver updated frames with `AccumulatedFrames > 0` and
+                // `TotalMetadataBufferSize == 0`. Cursor-only updates always
+                // have `LastPresentTime == 0` and `AccumulatedFrames == 0`.
                 let desktop_changed = info.LastPresentTime != 0
-                    && (self.need_full_frame
-                        || (info.AccumulatedFrames > 0 && info.TotalMetadataBufferSize > 0));
+                    && (self.need_full_frame || info.AccumulatedFrames > 0);
                 if desktop_changed {
                     if let Some(res) = resource.as_ref() {
                         match self.copy_desktop(res) {
@@ -1873,7 +1902,7 @@ mod win {
             let mut backoff = REOPEN_BACKOFF;
             let mut warned = false;
             loop {
-                if self.control.sleep(backoff) {
+                if self.shared.sleep(backoff) {
                     return false;
                 }
                 let attempt = list_monitors().and_then(|monitors| {
@@ -1898,7 +1927,7 @@ mod win {
                                 "display geometry changed"
                             );
                             self.last = None;
-                            *self.last_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            self.shared.lock().last = None;
                             self.broadcast_event(&FeedEvent::MonitorChanged(m.clone()));
                         }
                         self.monitor = m;
@@ -2267,5 +2296,87 @@ mod tests {
         assert!(convert_pointer_shape(POINTER_SHAPE_MONOCHROME, 8, 1, 1, 0, 0, &[0; 1]).is_none());
         assert!(convert_pointer_shape(POINTER_SHAPE_COLOR, 0, 0, 0, 0, 0, &[]).is_none());
         assert!(convert_pointer_shape(99, 1, 1, 4, 0, 0, &[0; 4]).is_none());
+    }
+
+    /// Regression test for the two-lock lost-wakeup deadlock between
+    /// `broadcast_frame` and `request_frame`: with subscribers and demand state
+    /// under a single mutex+condvar, concurrent consumers immediately
+    /// re-requesting frames after delivery must never stall the producer.
+    #[test]
+    fn single_lock_feed_demand_never_loses_wakeups() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct Sub {
+            tx: std::sync::mpsc::Sender<u64>,
+            wants: bool,
+        }
+        #[derive(Default)]
+        struct State {
+            subs: Vec<Sub>,
+            stop: bool,
+        }
+
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let mut rxs = Vec::new();
+        for _ in 0..2 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            shared.0.lock().unwrap().subs.push(Sub { tx, wants: true });
+            rxs.push(rx);
+        }
+
+        let prod_shared = Arc::clone(&shared);
+        let producer = std::thread::spawn(move || {
+            let mut seq = 0u64;
+            loop {
+                let (lock, cv) = &*prod_shared;
+                let guard = lock.lock().unwrap();
+                let mut st = cv
+                    .wait_while(guard, |s| !s.stop && !s.subs.iter().any(|sub| sub.wants))
+                    .unwrap();
+                if st.stop {
+                    return;
+                }
+                seq += 1;
+                let mut targets = Vec::new();
+                for sub in &mut st.subs {
+                    if sub.wants {
+                        sub.wants = false;
+                        targets.push(sub.tx.clone());
+                    }
+                }
+                drop(st);
+                for tx in targets {
+                    let _ = tx.send(seq);
+                }
+            }
+        });
+
+        const FRAMES: usize = 2_000;
+        let consumers: Vec<_> = rxs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, rx)| {
+                let c_shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    for _ in 0..FRAMES {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        rx.recv_timeout(rem)
+                            .expect("consumer stalled due to lost wakeup");
+                        let (lock, cv) = &*c_shared;
+                        lock.lock().unwrap().subs[idx].wants = true;
+                        cv.notify_all();
+                    }
+                })
+            })
+            .collect();
+
+        for c in consumers {
+            c.join().unwrap();
+        }
+        shared.0.lock().unwrap().stop = true;
+        shared.1.notify_all();
+        producer.join().unwrap();
     }
 }

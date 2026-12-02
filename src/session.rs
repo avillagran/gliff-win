@@ -662,16 +662,21 @@ impl Session {
                     self.refines = 0;
                     self.next_refine_at = now + REFINE_EVERY;
                 }
-            } else if now >= self.next_refine_at && self.refines < self.max_refines() {
+            } else if self.want_keyframe
+                || (now >= self.next_refine_at && self.refines < self.max_refines())
+            {
                 if let Some(frame) = self.last_frame.take() {
                     if self.matches_output(&frame) {
+                        let forced_keyframe = self.want_keyframe;
                         let Some(bytes) = self.encode_and_send(&frame, true)? else {
                             return Ok(());
                         };
-                        self.refines += 1;
-                        self.next_refine_at = now + REFINE_EVERY;
-                        if (bytes as f64) < self.refined_done_bytes() {
-                            self.refines = self.max_refines();
+                        if !forced_keyframe {
+                            self.refines += 1;
+                            self.next_refine_at = now + REFINE_EVERY;
+                            if (bytes as f64) < self.refined_done_bytes() {
+                                self.refines = self.max_refines();
+                            }
                         }
                         self.last_frame = Some(frame);
                     }
@@ -679,7 +684,9 @@ impl Session {
             }
         }
         if !self.capture_asked {
-            self.capturer().request_frame().ok();
+            self.capturer()
+                .request_frame()
+                .context("request next desktop frame")?;
             self.capture_asked = true;
         }
         Ok(())
@@ -713,13 +720,17 @@ impl Session {
     }
 
     fn refine_wake(&self) -> Instant {
-        self.next_refine_at.max(self.next_send_at)
+        if self.want_keyframe {
+            self.next_send_at
+        } else {
+            self.next_refine_at.max(self.next_send_at)
+        }
     }
 
     fn can_refine(&self) -> bool {
         self.pending.is_none()
             && self.last_frame.is_some()
-            && self.refines < self.max_refines()
+            && (self.want_keyframe || self.refines < self.max_refines())
             && self.link_has_room()
     }
 
