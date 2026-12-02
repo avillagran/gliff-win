@@ -276,7 +276,9 @@ fn convert_pointer_shape(
 
 #[cfg(windows)]
 mod win {
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -369,9 +371,20 @@ mod win {
         inner: Arc<DeviceInner>,
     }
 
+    static SHARED_DEVICES: OnceLock<Mutex<HashMap<u32, Weak<DeviceInner>>>> = OnceLock::new();
+
     impl SharedDevice {
-        /// Create a D3D11 device on DXGI adapter `adapter_index`.
+        /// Open or reuse the process-wide D3D11 device on DXGI adapter `adapter_index`.
+        /// Sharing one D3D11 device per adapter allows multiple Gliff tabs
+        /// (including `winpc` + `2@winpc` + `all@winpc` simultaneously) to share
+        /// DXGI Desktop Duplication textures zero-copy without `E_INVALIDARG`.
         pub fn new(adapter_index: u32) -> Result<Self> {
+            let cache = SHARED_DEVICES.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&adapter_index).and_then(Weak::upgrade) {
+                return Ok(Self { inner: existing });
+            }
+
             let factory = dxgi_factory()?;
             // SAFETY: `factory` is a valid IDXGIFactory1; EnumAdapters1 only
             // reads the index and returns an owned interface.
@@ -417,15 +430,15 @@ mod win {
                 Err(e) => tracing::warn!("ID3D11Multithread unavailable: {e}"),
             }
 
-            tracing::info!(adapter = %adapter_name, adapter_index, "created D3D11 device");
-            Ok(Self {
-                inner: Arc::new(DeviceInner {
-                    device,
-                    context,
-                    adapter_name,
-                    adapter_index,
-                }),
-            })
+            tracing::info!(adapter = %adapter_name, adapter_index, "created shared D3D11 device");
+            let inner = Arc::new(DeviceInner {
+                device,
+                context,
+                adapter_name,
+                adapter_index,
+            });
+            map.insert(adapter_index, Arc::downgrade(&inner));
+            Ok(Self { inner })
         }
 
         pub fn device(&self) -> &ID3D11Device {
@@ -779,37 +792,208 @@ mod win {
             st.stop
         }
 
-        fn clear_demand(&self) {
-            let mut st = self.lock();
-            st.frame_requested = false;
-            st.recapture = false;
+        fn clear_recapture(&self) {
+            self.lock().recapture = false;
         }
     }
 
-    /// Demand-driven Desktop Duplication capture running on its own thread.
-    pub struct Capturer {
-        control: Arc<Control>,
-        thread: Option<JoinHandle<()>>,
+    enum FeedEvent {
+        Frame(Arc<PooledTexture>),
+        CursorShape {
+            width: u32,
+            height: u32,
+            hot_x: i32,
+            hot_y: i32,
+            argb: Vec<u8>,
+        },
+        CursorPos {
+            x: f64,
+            y: f64,
+            visible: bool,
+        },
+        MonitorChanged(MonitorInfo),
+        Stopped,
+        Error(String),
     }
 
-    impl Capturer {
-        pub fn start(
-            device: SharedDevice,
-            monitor: MonitorInfo,
+    enum SubSink {
+        Direct {
             tx: UnboundedSender<CaptureEvent>,
-        ) -> Result<Self> {
+            device: SharedDevice,
+        },
+        Composite {
+            output_idx: usize,
+            tx: std::sync::mpsc::Sender<(usize, FeedEvent)>,
+        },
+    }
+
+    impl SubSink {
+        fn send_frame(&self, tex: Arc<PooledTexture>) -> bool {
+            match self {
+                SubSink::Direct { tx, device } => tx
+                    .send(CaptureEvent::Frame(CapturedFrame {
+                        tex,
+                        device: device.clone(),
+                    }))
+                    .is_ok(),
+                SubSink::Composite { output_idx, tx } => {
+                    tx.send((*output_idx, FeedEvent::Frame(tex))).is_ok()
+                }
+            }
+        }
+
+        fn send_event(&self, ev: &FeedEvent) -> bool {
+            match (self, ev) {
+                (
+                    SubSink::Direct { tx, .. },
+                    FeedEvent::CursorShape {
+                        width,
+                        height,
+                        hot_x,
+                        hot_y,
+                        argb,
+                    },
+                ) => tx
+                    .send(CaptureEvent::CursorShape {
+                        width: *width,
+                        height: *height,
+                        hot_x: *hot_x,
+                        hot_y: *hot_y,
+                        argb: argb.clone(),
+                    })
+                    .is_ok(),
+                (SubSink::Direct { tx, .. }, FeedEvent::CursorPos { x, y, visible }) => tx
+                    .send(CaptureEvent::CursorPos {
+                        x: *x,
+                        y: *y,
+                        visible: *visible,
+                    })
+                    .is_ok(),
+                (SubSink::Direct { tx, .. }, FeedEvent::MonitorChanged(m)) => {
+                    tx.send(CaptureEvent::MonitorChanged(m.clone())).is_ok()
+                }
+                (SubSink::Direct { tx, .. }, FeedEvent::Stopped) => {
+                    tx.send(CaptureEvent::Stopped).is_ok()
+                }
+                (SubSink::Direct { tx, .. }, FeedEvent::Error(e)) => {
+                    tx.send(CaptureEvent::Error(e.clone())).is_ok()
+                }
+                (SubSink::Direct { .. }, FeedEvent::Frame(_)) => true,
+                (
+                    SubSink::Composite { output_idx, tx },
+                    FeedEvent::CursorShape {
+                        width,
+                        height,
+                        hot_x,
+                        hot_y,
+                        argb,
+                    },
+                ) => tx
+                    .send((
+                        *output_idx,
+                        FeedEvent::CursorShape {
+                            width: *width,
+                            height: *height,
+                            hot_x: *hot_x,
+                            hot_y: *hot_y,
+                            argb: argb.clone(),
+                        },
+                    ))
+                    .is_ok(),
+                (SubSink::Composite { output_idx, tx }, FeedEvent::CursorPos { x, y, visible }) => {
+                    tx.send((
+                        *output_idx,
+                        FeedEvent::CursorPos {
+                            x: *x,
+                            y: *y,
+                            visible: *visible,
+                        },
+                    ))
+                    .is_ok()
+                }
+                (SubSink::Composite { output_idx, tx }, FeedEvent::MonitorChanged(m)) => tx
+                    .send((*output_idx, FeedEvent::MonitorChanged(m.clone())))
+                    .is_ok(),
+                (SubSink::Composite { output_idx, tx }, FeedEvent::Stopped) => {
+                    tx.send((*output_idx, FeedEvent::Stopped)).is_ok()
+                }
+                (SubSink::Composite { output_idx, tx }, FeedEvent::Error(e)) => {
+                    tx.send((*output_idx, FeedEvent::Error(e.clone()))).is_ok()
+                }
+                (SubSink::Composite { .. }, FeedEvent::Frame(_)) => true,
+            }
+        }
+    }
+
+    struct Subscriber {
+        id: u64,
+        sink: SubSink,
+        wants_frame: bool,
+        seen_frame: bool,
+    }
+
+    type FeedMap = HashMap<(u32, u32), Weak<SharedFeed>>;
+    static NEXT_SUB_ID: AtomicU64 = AtomicU64::new(1);
+    static SHARED_FEEDS: OnceLock<Mutex<FeedMap>> = OnceLock::new();
+
+    /// One shared DXGI Desktop Duplication producer per physical monitor
+    /// `(adapter_index, output_index)`. Fanning out GPU textures via `Arc`
+    /// allows any number of concurrent sessions (e.g. `winpc` + `2@winpc` +
+    /// `all@winpc`, or two Linux clients at once) without hitting Windows'
+    /// one-duplication-per-output-per-process limit (`E_INVALIDARG`).
+    struct SharedFeed {
+        control: Arc<Control>,
+        subs: Arc<Mutex<Vec<Subscriber>>>,
+        last: Arc<Mutex<Option<Arc<PooledTexture>>>>,
+        thread: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl SharedFeed {
+        fn get_or_start(device: SharedDevice, monitor: MonitorInfo) -> Result<Arc<Self>> {
+            let key = (monitor.adapter_index, monitor.output_index);
+            let registry = SHARED_FEEDS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                if existing.is_running() {
+                    tracing::info!(
+                        display = %monitor.name,
+                        "attaching session to existing shared DXGI capture feed"
+                    );
+                    return Ok(existing);
+                }
+            }
+
             let control = Arc::new(Control::default());
+            let subs = Arc::new(Mutex::new(Vec::new()));
+            let last = Arc::new(Mutex::new(None));
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
             let thread_control = Arc::clone(&control);
+            let thread_subs = Arc::clone(&subs);
+            let thread_last = Arc::clone(&last);
             let thread = std::thread::Builder::new()
-                .name("gliff-capture".into())
-                .spawn(move || capture_thread(device, monitor, tx, thread_control, ready_tx))
-                .context("failed to spawn capture thread")?;
+                .name(format!("gliff-cap-{}", monitor.name))
+                .spawn(move || {
+                    feed_thread(
+                        device,
+                        monitor,
+                        thread_subs,
+                        thread_last,
+                        thread_control,
+                        ready_tx,
+                    )
+                })
+                .context("failed to spawn shared capture thread")?;
             match ready_rx.recv() {
-                Ok(Ok(())) => Ok(Self {
-                    control,
-                    thread: Some(thread),
-                }),
+                Ok(Ok(())) => {
+                    let feed = Arc::new(Self {
+                        control,
+                        subs,
+                        last,
+                        thread: Mutex::new(Some(thread)),
+                    });
+                    map.insert(key, Arc::downgrade(&feed));
+                    Ok(feed)
+                }
                 Ok(Err(e)) => {
                     let _ = thread.join();
                     Err(e)
@@ -821,33 +1005,90 @@ mod win {
             }
         }
 
-        fn ensure_running(&self) -> Result<()> {
-            match &self.thread {
-                Some(t) if !t.is_finished() => Ok(()),
-                _ => bail!("capture thread has stopped"),
+        fn is_running(&self) -> bool {
+            self.thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|t| !t.is_finished())
+        }
+
+        fn subscribe(&self, sink: SubSink) -> u64 {
+            let id = NEXT_SUB_ID.fetch_add(1, Ordering::Relaxed);
+            self.subs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Subscriber {
+                    id,
+                    sink,
+                    wants_frame: false,
+                    seen_frame: false,
+                });
+            id
+        }
+
+        fn unsubscribe(&self, id: u64) {
+            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain(|s| s.id != id);
+            let any_want = subs.iter().any(|s| s.wants_frame);
+            drop(subs);
+            if !any_want {
+                self.control.lock().frame_requested = false;
             }
         }
 
-        /// Ask for the next updated desktop frame.
-        pub fn request_frame(&self) -> Result<()> {
-            self.ensure_running()?;
+        fn request_frame(&self, id: u64) -> Result<()> {
+            if !self.is_running() {
+                bail!("capture thread has stopped");
+            }
+            let cached = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            {
+                let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sub) = subs.iter_mut().find(|s| s.id == id) {
+                    if !sub.seen_frame {
+                        if let Some(tex) = cached {
+                            sub.seen_frame = true;
+                            sub.wants_frame = false;
+                            let _ = sub.sink.send_frame(tex);
+                            return Ok(());
+                        }
+                    }
+                    sub.wants_frame = true;
+                }
+            }
             self.control.lock().frame_requested = true;
             self.control.cv.notify_all();
             Ok(())
         }
 
-        /// Ask for a frame right away, re-sending the last image if the
-        /// desktop has not changed.
-        pub fn recapture(&self) -> Result<()> {
-            self.ensure_running()?;
-            self.control.lock().recapture = true;
+        fn recapture(&self, id: u64) -> Result<()> {
+            if !self.is_running() {
+                bail!("capture thread has stopped");
+            }
+            if let Some(cached) = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sub) = subs.iter_mut().find(|s| s.id == id) {
+                    sub.wants_frame = false;
+                    let _ = sub.sink.send_frame(cached);
+                    return Ok(());
+                }
+            }
+            {
+                let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sub) = subs.iter_mut().find(|s| s.id == id) {
+                    sub.wants_frame = true;
+                }
+            }
+            {
+                let mut st = self.control.lock();
+                st.frame_requested = true;
+                st.recapture = true;
+            }
             self.control.cv.notify_all();
             Ok(())
         }
 
-        /// Wake the capture thread from idle backoff immediately when client
-        /// input arrives, keeping idle CPU near 0% with zero extra latency.
-        pub fn notify_activity(&self) {
+        fn notify_activity(&self) {
             let mut st = self.control.lock();
             if !st.wake_active {
                 st.wake_active = true;
@@ -856,61 +1097,404 @@ mod win {
         }
     }
 
-    impl Drop for Capturer {
+    impl Drop for SharedFeed {
         fn drop(&mut self) {
             self.control.lock().stop = true;
             self.control.cv.notify_all();
-            if let Some(thread) = self.thread.take() {
+            if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = thread.join();
             }
         }
     }
 
-    fn capture_thread(
-        device: SharedDevice,
-        monitor: MonitorInfo,
-        tx: UnboundedSender<CaptureEvent>,
-        control: Arc<Control>,
-        ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
-    ) {
-        // SAFETY: called once at the start of this thread; balanced by
-        // CoUninitialize below only when it succeeded.
-        let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    enum CompositeCmd {
+        RequestFrame,
+        Recapture,
+        Stop,
+    }
 
-        // The worker owns every COM object, so they are released before
-        // CoUninitialize runs.
-        match CaptureWorker::new(device, monitor, tx.clone(), Arc::clone(&control)) {
-            Ok(mut worker) => {
-                let _ = ready_tx.send(Ok(()));
-                drop(ready_tx);
-                if let Err(e) = worker.run() {
-                    tracing::error!("capture failed: {e:#}");
-                    let _ = tx.send(CaptureEvent::Error(format!("{e:#}")));
+    struct CompositeHandle {
+        feeds: Vec<(Arc<SharedFeed>, u64)>,
+        cmd_tx: std::sync::mpsc::Sender<CompositeCmd>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for CompositeHandle {
+        fn drop(&mut self) {
+            let _ = self.cmd_tx.send(CompositeCmd::Stop);
+            for (feed, id) in &self.feeds {
+                feed.unsubscribe(*id);
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    enum CapturerInner {
+        Single { feed: Arc<SharedFeed>, sub_id: u64 },
+        Composite(CompositeHandle),
+    }
+
+    /// Demand-driven Desktop Duplication handle for one session (backed by
+    /// shared per-output DXGI feeds so multiple sessions never conflict).
+    pub struct Capturer {
+        inner: CapturerInner,
+    }
+
+    impl Capturer {
+        pub fn start(
+            device: SharedDevice,
+            monitor: MonitorInfo,
+            tx: UnboundedSender<CaptureEvent>,
+        ) -> Result<Self> {
+            if monitor.name.eq_ignore_ascii_case("ALL") {
+                return Self::start_composite(device, tx);
+            }
+            let feed = SharedFeed::get_or_start(device.clone(), monitor)?;
+            let sub_id = feed.subscribe(SubSink::Direct { tx, device });
+            // If this shared feed already has a frame cached (e.g. second tab on
+            // the same display), deliver it right away on the first request.
+            Ok(Self {
+                inner: CapturerInner::Single { feed, sub_id },
+            })
+        }
+
+        fn start_composite(
+            device: SharedDevice,
+            tx: UnboundedSender<CaptureEvent>,
+        ) -> Result<Self> {
+            let monitors = list_monitors()?;
+            let (bounds, outputs) = super::composite_monitor(&monitors)?;
+            let (ev_tx, ev_rx) = std::sync::mpsc::channel::<(usize, FeedEvent)>();
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<CompositeCmd>();
+            let mut feeds = Vec::with_capacity(outputs.len());
+            for (idx, m) in outputs.iter().enumerate() {
+                let feed = SharedFeed::get_or_start(device.clone(), m.clone())?;
+                let sub_id = feed.subscribe(SubSink::Composite {
+                    output_idx: idx,
+                    tx: ev_tx.clone(),
+                });
+                feeds.push((feed, sub_id));
+            }
+            drop(ev_tx);
+
+            let canvas = create_black_canvas(device.device(), bounds.width, bounds.height)?;
+            let worker_feeds: Vec<(Arc<SharedFeed>, u64, MonitorInfo)> = feeds
+                .iter()
+                .zip(outputs)
+                .map(|((f, id), m)| (Arc::clone(f), *id, m))
+                .collect();
+            tracing::info!(
+                display = "ALL",
+                outputs = worker_feeds.len(),
+                width = bounds.width,
+                height = bounds.height,
+                "combined multi-monitor compositor started (sharing per-output DXGI feeds)"
+            );
+            let thread = std::thread::Builder::new()
+                .name("gliff-composite".into())
+                .spawn(move || {
+                    composite_thread(device, bounds, canvas, worker_feeds, ev_rx, cmd_rx, tx)
+                })
+                .context("failed to spawn composite thread")?;
+
+            Ok(Self {
+                inner: CapturerInner::Composite(CompositeHandle {
+                    feeds,
+                    cmd_tx,
+                    thread: Some(thread),
+                }),
+            })
+        }
+
+        /// Ask for the next updated desktop frame.
+        pub fn request_frame(&self) -> Result<()> {
+            match &self.inner {
+                CapturerInner::Single { feed, sub_id } => feed.request_frame(*sub_id),
+                CapturerInner::Composite(c) => {
+                    c.cmd_tx
+                        .send(CompositeCmd::RequestFrame)
+                        .map_err(|_| anyhow!("composite thread has stopped"))?;
+                    for (feed, id) in &c.feeds {
+                        let _ = feed.request_frame(*id);
+                    }
+                    Ok(())
                 }
-                drop(worker);
-                let _ = tx.send(CaptureEvent::Stopped);
-            }
-            Err(e) => {
-                let _ = ready_tx.send(Err(e));
             }
         }
 
-        if com_initialized {
-            // SAFETY: balances the successful CoInitializeEx on this thread;
-            // all COM objects created here have been dropped.
-            unsafe { CoUninitialize() };
+        /// Ask for a frame right away, re-sending the last image if the
+        /// desktop has not changed.
+        pub fn recapture(&self) -> Result<()> {
+            match &self.inner {
+                CapturerInner::Single { feed, sub_id } => feed.recapture(*sub_id),
+                CapturerInner::Composite(c) => {
+                    c.cmd_tx
+                        .send(CompositeCmd::Recapture)
+                        .map_err(|_| anyhow!("composite thread has stopped"))?;
+                    for (feed, id) in &c.feeds {
+                        let _ = feed.recapture(*id);
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        /// Wake the capture thread(s) from idle backoff immediately when client
+        /// input arrives, keeping idle CPU near 0% with zero extra latency.
+        pub fn notify_activity(&self) {
+            match &self.inner {
+                CapturerInner::Single { feed, .. } => feed.notify_activity(),
+                CapturerInner::Composite(c) => {
+                    for (feed, _) in &c.feeds {
+                        feed.notify_activity();
+                    }
+                }
+            }
         }
     }
 
-    struct CompositeOutput {
-        info: MonitorInfo,
-        dupl: IDXGIOutputDuplication,
-        has_frame: bool,
+    impl Drop for Capturer {
+        fn drop(&mut self) {
+            if let CapturerInner::Single { feed, sub_id } = &self.inner {
+                feed.unsubscribe(*sub_id);
+            }
+        }
     }
 
-    struct CompositeState {
+    fn composite_thread(
+        device: SharedDevice,
+        bounds: MonitorInfo,
         canvas: ID3D11Texture2D,
-        outputs: Vec<CompositeOutput>,
+        feeds: Vec<(Arc<SharedFeed>, u64, MonitorInfo)>,
+        ev_rx: std::sync::mpsc::Receiver<(usize, FeedEvent)>,
+        cmd_rx: std::sync::mpsc::Receiver<CompositeCmd>,
+        tx: UnboundedSender<CaptureEvent>,
+    ) {
+        let mut pool = Arc::new(TexturePool::new(
+            bounds.width,
+            bounds.height,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ));
+        let mut has_output_frame = vec![false; feeds.len()];
+        let mut last_composite: Option<Arc<PooledTexture>> = None;
+        let mut wants_frame = false;
+        let mut seeded_initial = false;
+
+        // Seed from any feed that already has a live cached GPU texture (e.g. DISPLAY1
+        // already open in another tab), and populate remaining static outputs via GDI.
+        let blit_to_canvas = |src: &ID3D11Texture2D, mon: &MonitorInfo| {
+            let dst_x = (mon.origin_x - bounds.origin_x).max(0) as u32;
+            let dst_y = (mon.origin_y - bounds.origin_y).max(0) as u32;
+            let ctx = device.context();
+            // SAFETY: Both textures live on the shared D3D11 device and fit in `canvas`.
+            unsafe {
+                ctx.CopySubresourceRegion(&canvas, 0, dst_x, dst_y, 0, src, 0, None);
+            }
+        };
+
+        let snapshot_missing = |has_frame: &mut [bool]| -> bool {
+            let mut any = false;
+            let ctx = device.context();
+            for (idx, (_, _, mon)) in feeds.iter().enumerate() {
+                if has_frame[idx] {
+                    continue;
+                }
+                if let Ok(pixels) = capture_gdi_bgra(mon) {
+                    let dst_x = (mon.origin_x - bounds.origin_x).max(0) as u32;
+                    let dst_y = (mon.origin_y - bounds.origin_y).max(0) as u32;
+                    let dst_box = D3D11_BOX {
+                        left: dst_x,
+                        top: dst_y,
+                        front: 0,
+                        right: (dst_x + mon.width).min(bounds.width),
+                        bottom: (dst_y + mon.height).min(bounds.height),
+                        back: 1,
+                    };
+                    // SAFETY: `pixels` matches mon.width*mon.height*4 and dst_box fits in `canvas`.
+                    unsafe {
+                        ctx.UpdateSubresource(
+                            &canvas,
+                            0,
+                            Some(&dst_box),
+                            pixels.as_ptr().cast(),
+                            mon.width * 4,
+                            0,
+                        );
+                    }
+                    has_frame[idx] = true;
+                    any = true;
+                }
+            }
+            any
+        };
+
+        let emit_canvas = |pool: &mut Arc<TexturePool>,
+                           last: &mut Option<Arc<PooledTexture>>,
+                           wants: &mut bool|
+         -> bool {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: bounds.width,
+                Height: bounds.height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ..Default::default()
+            };
+            if !pool.matches(&desc) {
+                *pool = Arc::new(TexturePool::new(
+                    bounds.width,
+                    bounds.height,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                ));
+            }
+            let Ok(slot) = pool.take(device.device()) else {
+                return true;
+            };
+            let ctx = device.context();
+            // SAFETY: Both textures belong to this device and have identical size & format.
+            unsafe {
+                ctx.CopyResource(&slot.texture, &canvas);
+                ctx.Flush();
+            }
+            let tex = Arc::new(PooledTexture {
+                texture: slot.texture,
+                srv: slot.srv,
+                width: bounds.width,
+                height: bounds.height,
+                pool: Arc::downgrade(pool),
+            });
+            *last = Some(Arc::clone(&tex));
+            *wants = false;
+            tx.send(CaptureEvent::Frame(CapturedFrame {
+                tex,
+                device: device.clone(),
+            }))
+            .is_ok()
+        };
+
+        loop {
+            // Drain pending commands from the session.
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    CompositeCmd::Stop => {
+                        let _ = tx.send(CaptureEvent::Stopped);
+                        return;
+                    }
+                    CompositeCmd::RequestFrame => {
+                        wants_frame = true;
+                        if !seeded_initial {
+                            seeded_initial = true;
+                            for (idx, (feed, _, mon)) in feeds.iter().enumerate() {
+                                if let Some(cached) =
+                                    feed.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                                {
+                                    blit_to_canvas(&cached.texture, mon);
+                                    has_output_frame[idx] = true;
+                                }
+                            }
+                            if (snapshot_missing(&mut has_output_frame)
+                                || has_output_frame.iter().any(|&v| v))
+                                && !emit_canvas(&mut pool, &mut last_composite, &mut wants_frame)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    CompositeCmd::Recapture => {
+                        wants_frame = true;
+                        let filled = snapshot_missing(&mut has_output_frame);
+                        if filled {
+                            if !emit_canvas(&mut pool, &mut last_composite, &mut wants_frame) {
+                                return;
+                            }
+                        } else if let Some(last) = last_composite.clone() {
+                            wants_frame = false;
+                            if tx
+                                .send(CaptureEvent::Frame(CapturedFrame {
+                                    tex: last,
+                                    device: device.clone(),
+                                }))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if tx.is_closed() {
+                return;
+            }
+
+            // Wait for any feed event (with a short timeout so commands are responsive).
+            let first = match ev_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(ev) => ev,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+
+            let mut updated_any = false;
+            let mut handle_ev = |idx: usize, ev: FeedEvent| -> bool {
+                let mon = &feeds[idx].2;
+                match ev {
+                    FeedEvent::Frame(tex) => {
+                        blit_to_canvas(&tex.texture, mon);
+                        has_output_frame[idx] = true;
+                        updated_any = true;
+                        true
+                    }
+                    FeedEvent::CursorShape {
+                        width,
+                        height,
+                        hot_x,
+                        hot_y,
+                        argb,
+                    } => tx
+                        .send(CaptureEvent::CursorShape {
+                            width,
+                            height,
+                            hot_x,
+                            hot_y,
+                            argb,
+                        })
+                        .is_ok(),
+                    FeedEvent::CursorPos { x, y, visible } => {
+                        if visible {
+                            let scale = f64::from(mon.scale.max(0.5));
+                            let gx = f64::from(mon.origin_x - bounds.origin_x) + x * scale;
+                            let gy = f64::from(mon.origin_y - bounds.origin_y) + y * scale;
+                            tx.send(CaptureEvent::CursorPos {
+                                x: gx,
+                                y: gy,
+                                visible: true,
+                            })
+                            .is_ok()
+                        } else {
+                            true
+                        }
+                    }
+                    FeedEvent::MonitorChanged(_) => true,
+                    FeedEvent::Stopped | FeedEvent::Error(_) => true,
+                }
+            };
+
+            if !handle_ev(first.0, first.1) {
+                return;
+            }
+            while let Ok((idx, ev)) = ev_rx.try_recv() {
+                if !handle_ev(idx, ev) {
+                    return;
+                }
+            }
+            if updated_any
+                && wants_frame
+                && !emit_canvas(&mut pool, &mut last_composite, &mut wants_frame)
+            {
+                return;
+            }
+        }
+        let _ = tx.send(CaptureEvent::Stopped);
     }
 
     fn create_black_canvas(
@@ -946,77 +1530,74 @@ mod win {
         tex.ok_or_else(|| anyhow!("CreateTexture2D returned no composite canvas"))
     }
 
-    fn open_composite(device: &SharedDevice) -> Result<(MonitorInfo, CompositeState)> {
-        let monitors = list_monitors()?;
-        let (bounds, outputs_info) = super::composite_monitor(&monitors)?;
-        let mut outputs = Vec::with_capacity(outputs_info.len());
-        for m in outputs_info {
-            let dupl = open_duplication(device, &m)?;
-            outputs.push(CompositeOutput {
-                info: m,
-                dupl,
-                has_frame: false,
-            });
-        }
-        let canvas = create_black_canvas(device.device(), bounds.width, bounds.height)?;
-        Ok((bounds, CompositeState { canvas, outputs }))
-    }
-
-    struct CaptureWorker {
+    fn feed_thread(
         device: SharedDevice,
         monitor: MonitorInfo,
-        tx: UnboundedSender<CaptureEvent>,
+        subs: Arc<Mutex<Vec<Subscriber>>>,
+        last_shared: Arc<Mutex<Option<Arc<PooledTexture>>>>,
+        control: Arc<Control>,
+        ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
+    ) {
+        // SAFETY: called once at the start of this thread; balanced by
+        // CoUninitialize below only when it succeeded.
+        let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+
+        match FeedWorker::new(
+            device,
+            monitor,
+            Arc::clone(&subs),
+            last_shared,
+            Arc::clone(&control),
+        ) {
+            Ok(mut worker) => {
+                let _ = ready_tx.send(Ok(()));
+                drop(ready_tx);
+                if let Err(e) = worker.run() {
+                    tracing::error!("capture failed: {e:#}");
+                    worker.broadcast_event(&FeedEvent::Error(format!("{e:#}")));
+                }
+                worker.broadcast_event(&FeedEvent::Stopped);
+                drop(worker);
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        }
+
+        if com_initialized {
+            // SAFETY: balances the successful CoInitializeEx on this thread;
+            // all COM objects created here have been dropped.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    struct FeedWorker {
+        device: SharedDevice,
+        monitor: MonitorInfo,
+        subs: Arc<Mutex<Vec<Subscriber>>>,
+        last_shared: Arc<Mutex<Option<Arc<PooledTexture>>>>,
         control: Arc<Control>,
         dupl: Option<IDXGIOutputDuplication>,
-        composite: Option<CompositeState>,
         pool: Arc<TexturePool>,
         last: Option<Arc<PooledTexture>>,
         need_full_frame: bool,
     }
 
-    impl CaptureWorker {
+    impl FeedWorker {
         fn new(
             device: SharedDevice,
             monitor: MonitorInfo,
-            tx: UnboundedSender<CaptureEvent>,
+            subs: Arc<Mutex<Vec<Subscriber>>>,
+            last_shared: Arc<Mutex<Option<Arc<PooledTexture>>>>,
             control: Arc<Control>,
         ) -> Result<Self> {
-            if monitor.name.eq_ignore_ascii_case("ALL") {
-                let (bounds, comp) = open_composite(&device)?;
-                tracing::info!(
-                    display = "ALL",
-                    outputs = comp.outputs.len(),
-                    width = bounds.width,
-                    height = bounds.height,
-                    origin_x = bounds.origin_x,
-                    origin_y = bounds.origin_y,
-                    "combined multi-monitor desktop duplication started"
-                );
-                let pool = Arc::new(TexturePool::new(
-                    bounds.width,
-                    bounds.height,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                ));
-                return Ok(Self {
-                    device,
-                    monitor: bounds,
-                    tx,
-                    control,
-                    dupl: None,
-                    composite: Some(comp),
-                    pool,
-                    last: None,
-                    need_full_frame: true,
-                });
-            }
-
             let dupl = open_duplication(&device, &monitor)?;
             tracing::info!(
                 display = %monitor.name,
                 width = monitor.width,
                 height = monitor.height,
                 scale = monitor.scale,
-                "desktop duplication started"
+                "shared desktop duplication started"
             );
             let pool = Arc::new(TexturePool::new(
                 monitor.width,
@@ -1026,43 +1607,48 @@ mod win {
             Ok(Self {
                 device,
                 monitor,
-                tx,
+                subs,
+                last_shared,
                 control,
                 dupl: Some(dupl),
-                composite: None,
                 pool,
                 last: None,
                 need_full_frame: true,
             })
         }
 
-        fn send(&self, event: CaptureEvent) -> bool {
-            self.tx.send(event).is_ok()
+        fn broadcast_event(&self, ev: &FeedEvent) {
+            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain(|s| s.sink.send_event(ev));
         }
 
-        fn send_frame(&self, tex: Arc<PooledTexture>) -> bool {
-            // Clear demand before sending: the consumer requests the next
-            // frame only after receiving this one.
-            self.control.clear_demand();
-            self.send(CaptureEvent::Frame(CapturedFrame {
-                tex,
-                device: self.device.clone(),
-            }))
+        fn broadcast_frame(&mut self, tex: Arc<PooledTexture>) {
+            self.last = Some(Arc::clone(&tex));
+            *self.last_shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&tex));
+            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain_mut(|s| {
+                if s.wants_frame {
+                    s.wants_frame = false;
+                    s.seen_frame = true;
+                    s.sink.send_frame(Arc::clone(&tex))
+                } else {
+                    true
+                }
+            });
+            let any_want = subs.iter().any(|s| s.wants_frame);
+            drop(subs);
+            let mut st = self.control.lock();
+            st.frame_requested = any_want;
+            st.recapture = false;
         }
 
         fn run(&mut self) -> Result<()> {
-            if self.composite.is_some() {
-                return self.run_composite();
-            }
             let mut idle_streak: u32 = 0;
             let mut first_frame_wait_start = Instant::now();
             loop {
                 let Some((_frame_requested, recapture)) = self.control.wait_for_demand() else {
                     return Ok(());
                 };
-                if self.tx.is_closed() {
-                    return Ok(());
-                }
                 let Some(dupl) = self.dupl.clone() else {
                     if !self.reopen() {
                         return Ok(());
@@ -1085,9 +1671,7 @@ mod win {
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         if recapture {
                             if let Some(last) = self.last.clone() {
-                                if !self.send_frame(last) {
-                                    return Ok(());
-                                }
+                                self.broadcast_frame(last);
                                 continue;
                             }
                         }
@@ -1096,13 +1680,12 @@ mod win {
                                 || first_frame_wait_start.elapsed() >= Duration::from_millis(120))
                         {
                             if let Some(tex) = self.try_initial_gdi_snapshot() {
-                                if !self.send_frame(tex) {
-                                    return Ok(());
-                                }
+                                self.broadcast_frame(tex);
                                 idle_streak = 0;
                                 continue;
                             }
                         }
+                        self.control.clear_recapture();
                         let interval = idle_poll_interval(idle_streak);
                         idle_streak = idle_streak.saturating_add(1);
                         let (stopped, active) = self.control.sleep_idle(interval);
@@ -1131,12 +1714,12 @@ mod win {
                     }
                 }
 
-                let mut events: Vec<CaptureEvent> = Vec::with_capacity(3);
+                let mut events: Vec<FeedEvent> = Vec::with_capacity(3);
                 let mut frame: Option<Arc<PooledTexture>> = None;
 
                 if info.PointerShapeBufferSize > 0 {
                     match read_pointer_shape(&dupl, info.PointerShapeBufferSize) {
-                        Ok(Some(c)) => events.push(CaptureEvent::CursorShape {
+                        Ok(Some(c)) => events.push(FeedEvent::CursorShape {
                             width: c.width,
                             height: c.height,
                             hot_x: c.hot_x,
@@ -1151,7 +1734,7 @@ mod win {
                 if info.LastMouseUpdateTime != 0 {
                     let scale = f64::from(self.monitor.scale.max(0.5));
                     let pos = info.PointerPosition;
-                    events.push(CaptureEvent::CursorPos {
+                    events.push(FeedEvent::CursorPos {
                         x: f64::from(pos.Position.x) / scale,
                         y: f64::from(pos.Position.y) / scale,
                         visible: pos.Visible.as_bool(),
@@ -1159,9 +1742,6 @@ mod win {
                 }
 
                 let mut copy_error = None;
-                // DXGI can return an initial pointer-only update with LastPresentTime == 0
-                // whose desktop texture is still uninitialized (black), or a present with
-                // zero accumulated frames / zero dirty+move metadata (unchanged pixels).
                 let desktop_changed = info.LastPresentTime != 0
                     && (self.need_full_frame
                         || (info.AccumulatedFrames > 0 && info.TotalMetadataBufferSize > 0));
@@ -1179,34 +1759,23 @@ mod win {
                 // resource (including the GPU copy, already flushed) is done.
                 let released = unsafe { dupl.ReleaseFrame() };
 
-                for event in events {
-                    if !self.send(event) {
-                        return Ok(());
-                    }
+                for event in &events {
+                    self.broadcast_event(event);
                 }
                 if let Some(tex) = frame {
                     self.need_full_frame = false;
-                    self.last = Some(Arc::clone(&tex));
-                    if !self.send_frame(tex) {
-                        return Ok(());
-                    }
+                    self.broadcast_frame(tex);
                 } else if recapture {
                     if let Some(last) = self.last.clone() {
-                        if !self.send_frame(last) {
-                            return Ok(());
-                        }
+                        self.broadcast_frame(last);
                     } else if let Some(tex) = self.try_initial_gdi_snapshot() {
-                        if !self.send_frame(tex) {
-                            return Ok(());
-                        }
+                        self.broadcast_frame(tex);
                     }
                 } else if self.last.is_none()
                     && first_frame_wait_start.elapsed() >= Duration::from_millis(120)
                 {
                     if let Some(tex) = self.try_initial_gdi_snapshot() {
-                        if !self.send_frame(tex) {
-                            return Ok(());
-                        }
+                        self.broadcast_frame(tex);
                     }
                 }
                 if let Some(e) = copy_error {
@@ -1223,301 +1792,6 @@ mod win {
             }
         }
 
-        /// Combined multi-monitor capture loop: duplicates every output on the
-        /// primary GPU adapter and blits updated outputs zero-copy into one
-        /// persistent virtual-desktop canvas (`CopySubresourceRegion`).
-        fn run_composite(&mut self) -> Result<()> {
-            let mut idle_streak: u32 = 0;
-            let mut first_frame_wait_start = Instant::now();
-            loop {
-                let Some((_frame_requested, recapture)) = self.control.wait_for_demand() else {
-                    return Ok(());
-                };
-                if self.tx.is_closed() {
-                    return Ok(());
-                }
-                if self.composite.is_none() {
-                    if !self.reopen_composite() {
-                        return Ok(());
-                    }
-                    idle_streak = 0;
-                    first_frame_wait_start = Instant::now();
-                    continue;
-                }
-
-                let bounds = self.monitor.clone();
-                let mut events: Vec<CaptureEvent> = Vec::new();
-                let mut updated_any = false;
-                let mut lost = false;
-
-                if let Some(comp) = self.composite.as_mut() {
-                    let ctx = self.device.context();
-                    for slot in &mut comp.outputs {
-                        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                        let mut resource: Option<IDXGIResource> = None;
-                        // SAFETY: `slot.dupl` is valid and both out pointers reference live locals.
-                        let acquired = unsafe {
-                            slot.dupl
-                                .AcquireNextFrame(ACQUIRE_TIMEOUT_MS, &mut info, &mut resource)
-                        };
-                        match acquired {
-                            Ok(()) => {}
-                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
-                            Err(e) => {
-                                tracing::info!(
-                                    display = %slot.info.name,
-                                    error = %e,
-                                    "combined desktop duplication lost; recreating"
-                                );
-                                drop(resource);
-                                lost = true;
-                                break;
-                            }
-                        }
-
-                        if info.PointerShapeBufferSize > 0 {
-                            if let Ok(Some(c)) =
-                                read_pointer_shape(&slot.dupl, info.PointerShapeBufferSize)
-                            {
-                                events.push(CaptureEvent::CursorShape {
-                                    width: c.width,
-                                    height: c.height,
-                                    hot_x: c.hot_x,
-                                    hot_y: c.hot_y,
-                                    argb: c.bgra,
-                                });
-                            }
-                        }
-
-                        if info.LastMouseUpdateTime != 0 && info.PointerPosition.Visible.as_bool() {
-                            let gx = (slot.info.origin_x - bounds.origin_x)
-                                + info.PointerPosition.Position.x;
-                            let gy = (slot.info.origin_y - bounds.origin_y)
-                                + info.PointerPosition.Position.y;
-                            events.push(CaptureEvent::CursorPos {
-                                x: f64::from(gx),
-                                y: f64::from(gy),
-                                visible: true,
-                            });
-                        }
-
-                        let desktop_changed = info.LastPresentTime != 0
-                            && (!slot.has_frame
-                                || (info.AccumulatedFrames > 0
-                                    && info.TotalMetadataBufferSize > 0));
-                        if desktop_changed {
-                            if let Some(res) = resource.as_ref() {
-                                if let Ok(src) = res.cast::<ID3D11Texture2D>() {
-                                    let dst_x =
-                                        (slot.info.origin_x - bounds.origin_x).max(0) as u32;
-                                    let dst_y =
-                                        (slot.info.origin_y - bounds.origin_y).max(0) as u32;
-                                    // SAFETY: Both textures belong to the shared D3D11 device and
-                                    // the output rectangle fits within `comp.canvas`.
-                                    unsafe {
-                                        ctx.CopySubresourceRegion(
-                                            &comp.canvas,
-                                            0,
-                                            dst_x,
-                                            dst_y,
-                                            0,
-                                            &src,
-                                            0,
-                                            None,
-                                        );
-                                    }
-                                    slot.has_frame = true;
-                                    updated_any = true;
-                                }
-                            }
-                        }
-                        drop(resource);
-                        // SAFETY: Frame was acquired above and GPU blit was submitted.
-                        if let Err(e) = unsafe { slot.dupl.ReleaseFrame() } {
-                            tracing::info!(
-                                display = %slot.info.name,
-                                error = %e,
-                                "combined ReleaseFrame failed; recreating"
-                            );
-                            lost = true;
-                            break;
-                        }
-                    }
-
-                    // Populate any static output that hasn't presented yet after ~120 ms
-                    // so all monitors render immediately in the combined view.
-                    if !lost
-                        && (recapture
-                            || first_frame_wait_start.elapsed() >= Duration::from_millis(120))
-                    {
-                        for slot in &mut comp.outputs {
-                            if !slot.has_frame {
-                                match capture_gdi_bgra(&slot.info) {
-                                    Ok(pixels) => {
-                                        let dst_x =
-                                            (slot.info.origin_x - bounds.origin_x).max(0) as u32;
-                                        let dst_y =
-                                            (slot.info.origin_y - bounds.origin_y).max(0) as u32;
-                                        let dst_box = D3D11_BOX {
-                                            left: dst_x,
-                                            top: dst_y,
-                                            front: 0,
-                                            right: (dst_x + slot.info.width).min(bounds.width),
-                                            bottom: (dst_y + slot.info.height).min(bounds.height),
-                                            back: 1,
-                                        };
-                                        // SAFETY: `pixels` matches `slot.info.width * slot.info.height * 4`
-                                        // and `dst_box` is clamped within `comp.canvas`.
-                                        unsafe {
-                                            ctx.UpdateSubresource(
-                                                &comp.canvas,
-                                                0,
-                                                Some(&dst_box),
-                                                pixels.as_ptr().cast(),
-                                                slot.info.width * 4,
-                                                0,
-                                            );
-                                        }
-                                        slot.has_frame = true;
-                                        updated_any = true;
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            display = %slot.info.name,
-                                            error = %err,
-                                            "initial composite GDI snapshot failed"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if lost {
-                    if !self.reopen_composite() {
-                        return Ok(());
-                    }
-                    idle_streak = 0;
-                    first_frame_wait_start = Instant::now();
-                    continue;
-                }
-
-                for event in events {
-                    if !self.send(event) {
-                        return Ok(());
-                    }
-                }
-
-                if updated_any {
-                    let canvas = self
-                        .composite
-                        .as_ref()
-                        .expect("composite state active")
-                        .canvas
-                        .clone();
-                    let tex = self.copy_canvas(&canvas)?;
-                    self.need_full_frame = false;
-                    self.last = Some(Arc::clone(&tex));
-                    idle_streak = 0;
-                    if !self.send_frame(tex) {
-                        return Ok(());
-                    }
-                } else if recapture {
-                    if let Some(last) = self.last.clone() {
-                        if !self.send_frame(last) {
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    let interval = idle_poll_interval(idle_streak);
-                    idle_streak = idle_streak.saturating_add(1);
-                    let (stopped, active) = self.control.sleep_idle(interval);
-                    if stopped {
-                        return Ok(());
-                    }
-                    if active {
-                        idle_streak = 0;
-                    }
-                }
-            }
-        }
-
-        fn copy_canvas(&mut self, canvas: &ID3D11Texture2D) -> Result<Arc<PooledTexture>> {
-            let w = self.monitor.width;
-            let h = self.monitor.height;
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                ..Default::default()
-            };
-            if !self.pool.matches(&desc) {
-                self.pool = Arc::new(TexturePool::new(w, h, DXGI_FORMAT_B8G8R8A8_UNORM));
-            }
-            let slot = self.pool.take(self.device.device())?;
-            let ctx = self.device.context();
-            // SAFETY: Both textures belong to this device and have identical size & format.
-            unsafe {
-                ctx.CopyResource(&slot.texture, canvas);
-                ctx.Flush();
-            }
-            Ok(Arc::new(PooledTexture {
-                texture: slot.texture,
-                srv: slot.srv,
-                width: w,
-                height: h,
-                pool: Arc::downgrade(&self.pool),
-            }))
-        }
-
-        fn reopen_composite(&mut self) -> bool {
-            self.composite = None;
-            let mut backoff = REOPEN_BACKOFF;
-            let mut warned = false;
-            loop {
-                if self.control.sleep(backoff) || self.tx.is_closed() {
-                    return false;
-                }
-                match open_composite(&self.device) {
-                    Ok((bounds, comp)) => {
-                        let old = &self.monitor;
-                        let changed = bounds.width != old.width
-                            || bounds.height != old.height
-                            || bounds.origin_x != old.origin_x
-                            || bounds.origin_y != old.origin_y;
-                        if changed {
-                            tracing::info!(
-                                width = bounds.width,
-                                height = bounds.height,
-                                outputs = comp.outputs.len(),
-                                "combined display geometry changed"
-                            );
-                            self.last = None;
-                            if !self.send(CaptureEvent::MonitorChanged(bounds.clone())) {
-                                return false;
-                            }
-                        }
-                        self.monitor = bounds;
-                        self.composite = Some(comp);
-                        self.need_full_frame = true;
-                        return true;
-                    }
-                    Err(e) => {
-                        if !warned {
-                            tracing::warn!(
-                                "cannot recreate combined desktop duplication yet: {e:#}"
-                            );
-                            warned = true;
-                        }
-                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                    }
-                }
-            }
-        }
-
-        /// Grab a one-shot GDI snapshot on a static monitor so the client
-        /// renders immediately without waiting for DWM to present a new frame.
         fn try_initial_gdi_snapshot(&mut self) -> Option<Arc<PooledTexture>> {
             match self.snapshot_gdi() {
                 Ok(tex) => {
@@ -1526,7 +1800,6 @@ mod win {
                         "captured initial static frame via GDI snapshot"
                     );
                     self.need_full_frame = false;
-                    self.last = Some(Arc::clone(&tex));
                     Some(tex)
                 }
                 Err(err) => {
@@ -1536,9 +1809,6 @@ mod win {
             }
         }
 
-        /// One-shot GDI snapshot of the target monitor uploaded into a pooled
-        /// D3D11 texture, used only when DXGI reports no present yet on a
-        /// completely static monitor (e.g. secondary DISPLAY2/3/4).
         fn snapshot_gdi(&mut self) -> Result<Arc<PooledTexture>> {
             let w = self.monitor.width;
             let h = self.monitor.height;
@@ -1569,7 +1839,6 @@ mod win {
             }))
         }
 
-        /// Copy the acquired desktop image into a pooled texture.
         fn copy_desktop(&mut self, resource: &IDXGIResource) -> Result<Arc<PooledTexture>> {
             let src: ID3D11Texture2D = resource
                 .cast()
@@ -1599,14 +1868,12 @@ mod win {
             }))
         }
 
-        /// Recreate the duplication after it was lost (mode change, secure
-        /// desktop, fullscreen switch, ...). Returns `false` when stopping.
         fn reopen(&mut self) -> bool {
             self.dupl = None;
             let mut backoff = REOPEN_BACKOFF;
             let mut warned = false;
             loop {
-                if self.control.sleep(backoff) || self.tx.is_closed() {
+                if self.control.sleep(backoff) {
                     return false;
                 }
                 let attempt = list_monitors().and_then(|monitors| {
@@ -1631,9 +1898,8 @@ mod win {
                                 "display geometry changed"
                             );
                             self.last = None;
-                            if !self.send(CaptureEvent::MonitorChanged(m.clone())) {
-                                return false;
-                            }
+                            *self.last_shared.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            self.broadcast_event(&FeedEvent::MonitorChanged(m.clone()));
                         }
                         self.monitor = m;
                         self.dupl = Some(d);

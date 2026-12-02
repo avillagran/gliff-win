@@ -96,7 +96,7 @@ gliff --output DISPLAY2 winpc
 gliff all@winpc            # or: gliff --output all winpc
 ```
 
-You can open individual monitors simultaneously in separate Gliff tabs (`winpc` + `2@winpc`), or use **`all@winpc`** to view all monitors together and drag windows/icons across screen edges with full mouse continuity. *(Note: Windows DXGI allows one duplication per display at a time, so disconnect single-monitor tabs before opening `all@winpc`.)*
+You can open individual monitors and **`all@winpc`** **simultaneously** in separate Gliff tabs — or connect multiple Linux clients at the same time — thanks to a shared per-output DXGI capture hub (`CopySubresourceRegion` compositing with zero duplicate DXGI sessions).
 
 ### Useful SSH utilities
 
