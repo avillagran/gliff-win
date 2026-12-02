@@ -9,11 +9,65 @@
 //! over Task Manager, elevated Administrator windows, installers, UAC prompts,
 //! and the Windows Lock Screen, while consuming ~0% CPU when idle.
 
+use std::path::Path;
 #[cfg(not(windows))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-#[cfg(not(windows))]
-use anyhow::Result;
+use anyhow::{Context, Result};
+
+/// Atomically replace `target` with a pre-staged `staged` binary using a
+/// rename-swap (`target` -> `backup`, `staged` -> `target`) with retries so
+/// transient Windows file locks (closing process handles / Defender scan)
+/// never abort an upgrade. Restores `backup` -> `target` on failure.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn replace_binary_atomically(
+    staged: &Path,
+    target: &Path,
+    backup: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = std::fs::remove_file(backup);
+        let moved_old = if target.exists() {
+            match std::fs::rename(target, backup) {
+                Ok(()) => true,
+                Err(e) => {
+                    if Instant::now() >= deadline {
+                        let _ = std::fs::remove_file(staged);
+                        return Err(e).with_context(|| {
+                            format!("replace {} with {}", target.display(), staged.display())
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            }
+        } else {
+            false
+        };
+
+        match std::fs::rename(staged, target) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(backup);
+                return Ok(());
+            }
+            Err(e) => {
+                if moved_old {
+                    let _ = std::fs::rename(backup, target);
+                }
+                if Instant::now() >= deadline {
+                    let _ = std::fs::remove_file(staged);
+                    return Err(e).with_context(|| {
+                        format!("replace {} with {}", target.display(), staged.display())
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
 
 #[cfg(not(windows))]
 pub fn install(_ssh_addr: &str, _data_dir: Option<&Path>, _prompt_new_keys: bool) -> Result<()> {
@@ -75,9 +129,10 @@ mod win {
     };
     use windows::Win32::System::Threading::{
         CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
-        OpenProcessToken, SetEvent, TerminateProcess, WaitForMultipleObjects, CREATE_NO_WINDOW,
-        DETACHED_PROCESS, PROCESS_ALL_ACCESS, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
-        PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+        OpenProcessToken, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+        CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_ALL_ACCESS, PROCESS_INFORMATION,
+        PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW,
+        STARTUPINFOW,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
@@ -276,6 +331,67 @@ mod win {
         Ok(())
     }
 
+    fn append_install_log(data_dir: &Path, msg: &str) {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(data_dir);
+        let path = data_dir.join("install.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+
+    /// Ensures that if an upgrade fails after stopping an existing `GliffWin`
+    /// service, we restore any backup binary and restart the previous service
+    /// so remote access is never left down.
+    struct ServiceRollbackGuard {
+        armed: bool,
+        target_exe: PathBuf,
+        backup_exe: PathBuf,
+        data_dir: PathBuf,
+    }
+
+    impl ServiceRollbackGuard {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for ServiceRollbackGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            if !self.target_exe.exists() && self.backup_exe.exists() {
+                let _ = std::fs::rename(&self.backup_exe, &self.target_exe);
+            }
+            let svc_name_w = to_wide(SERVICE_NAME);
+            // SAFETY: Valid SCM + Service open request to restart the existing service on rollback.
+            let restarted = unsafe {
+                OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
+                    .ok()
+                    .map(OwnedScHandle)
+                    .and_then(|scm| {
+                        OpenServiceW(scm.0, PCWSTR(svc_name_w.as_ptr()), SERVICE_ALL_ACCESS)
+                            .ok()
+                            .map(OwnedScHandle)
+                    })
+                    .is_some_and(|svc| match StartServiceW(svc.0, None) {
+                        Ok(()) => true,
+                        Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => true,
+                        Err(_) => false,
+                    })
+            };
+            append_install_log(
+                &self.data_dir,
+                &format!("upgrade failed; rolled back and restarted previous service: {restarted}"),
+            );
+        }
+    }
+
     /// Install (or upgrade) `gliff-win.exe` into `C:\Program Files\gliff-win\`,
     /// configure Windows Firewall, migrate SSH keys to `C:\ProgramData\gliff-win\`,
     /// and register + start the elevated `GliffWin` Windows Service (`AUTO_START`).
@@ -291,12 +407,47 @@ mod win {
             return relaunch_elevated(&args);
         }
 
-        let current_exe = std::env::current_exe().context("resolve current executable path")?;
-        let target_exe = program_files_exe();
         let data_dir = data_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(system_data_dir);
-        migrate_keys_to_system_dir(&data_dir)?;
+        append_install_log(
+            &data_dir,
+            &format!(
+                "starting --install v{} (ssh={ssh_addr}, prompt_new_keys={prompt_new_keys})",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+        let res = install_elevated(ssh_addr, &data_dir, prompt_new_keys);
+        match &res {
+            Ok(()) => append_install_log(
+                &data_dir,
+                &format!("completed --install v{} successfully", env!("CARGO_PKG_VERSION")),
+            ),
+            Err(e) => append_install_log(&data_dir, &format!("--install failed: {e:#}")),
+        }
+        res
+    }
+
+    fn install_elevated(ssh_addr: &str, data_dir: &Path, prompt_new_keys: bool) -> Result<()> {
+        let current_exe = std::env::current_exe().context("resolve current executable path")?;
+        let target_exe = program_files_exe();
+        let staged_exe = target_exe.with_extension("exe.new");
+        let backup_exe = target_exe.with_extension("exe.old");
+        migrate_keys_to_system_dir(data_dir)?;
+
+        // 1. Stage the new binary to `gliff-win.exe.new` BEFORE stopping the
+        //    existing service so any I/O failure leaves the live service untouched.
+        let need_replace = !same_path(&current_exe, &target_exe);
+        if need_replace {
+            if let Some(parent) = target_exe.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            let _ = std::fs::remove_file(&staged_exe);
+            std::fs::copy(&current_exe, &staged_exe).with_context(|| {
+                format!("stage {} to {}", current_exe.display(), staged_exe.display())
+            })?;
+        }
 
         let svc_name_w = to_wide(SERVICE_NAME);
         let display_name_w = to_wide(SERVICE_DISPLAY_NAME);
@@ -308,47 +459,61 @@ mod win {
         } {
             Ok(h) => OwnedScHandle(h),
             Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                let _ = std::fs::remove_file(&staged_exe);
                 bail!("Administrator privileges are required to install the GliffWin service. Re-run from an elevated PowerShell/Terminal.");
             }
-            Err(e) => return Err(e).context("OpenSCManagerW failed"),
+            Err(e) => {
+                let _ = std::fs::remove_file(&staged_exe);
+                return Err(e).context("OpenSCManagerW failed");
+            }
         };
 
-        // 1. Stop any existing GliffWin service and any standalone gliff-win.exe
-        //    BEFORE copying over `C:\Program Files\gliff-win\gliff-win.exe`.
+        // 2. Stop any existing GliffWin service and any standalone gliff-win.exe,
+        //    arming a rollback guard so any later failure restarts the previous service.
         // SAFETY: `scm.0` is valid and `svc_name_w` is NUL-terminated UTF-16.
         let existing_svc =
             unsafe { OpenServiceW(scm.0, PCWSTR(svc_name_w.as_ptr()), SERVICE_ALL_ACCESS) }
                 .ok()
                 .map(OwnedScHandle);
+        let mut rollback = ServiceRollbackGuard {
+            armed: false,
+            target_exe: target_exe.clone(),
+            backup_exe: backup_exe.clone(),
+            data_dir: data_dir.to_path_buf(),
+        };
+        let stopped_existing = existing_svc.is_some();
         if let Some(svc) = &existing_svc {
             stop_service_and_wait(svc.0);
+            rollback.armed = true;
         }
         let killed = terminate_other_gliff_instances();
         if killed > 0 {
             eprintln!("Stopped {killed} existing gliff-win.exe process(es).");
-            std::thread::sleep(Duration::from_millis(500));
+        }
+        if stopped_existing || killed > 0 {
+            // Brief settle time so Windows releases executable image mappings.
+            std::thread::sleep(Duration::from_millis(250));
         }
 
-        // 2. Copy binary into `C:\Program Files\gliff-win\gliff-win.exe` (unless
-        //    we are already running from that exact path).
-        let installed_exe = if !same_path(&current_exe, &target_exe) {
-            if let Some(parent) = target_exe.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
-            }
-            std::fs::copy(&current_exe, &target_exe).with_context(|| {
-                format!("copy {} to {}", current_exe.display(), target_exe.display())
-            })?;
+        // 3. Atomically swap `gliff-win.exe.new` -> `gliff-win.exe` (rename-swap
+        //    with retries handles Defender scans / closing image handles).
+        let installed_exe = if need_replace {
+            super::replace_binary_atomically(
+                &staged_exe,
+                &target_exe,
+                &backup_exe,
+                Duration::from_secs(6),
+            )?;
             eprintln!("Installed binary to {}", target_exe.display());
             target_exe
         } else {
             current_exe
         };
 
-        // 3. Configure Windows Firewall inbound rule for the SSH port.
+        // 4. Configure Windows Firewall inbound rule for the SSH port.
         ensure_firewall_rule(parse_tcp_port(ssh_addr), &installed_exe);
 
-        // 4. Register or update the GliffWin Windows Service (`SERVICE_AUTO_START`).
+        // 5. Register or update the GliffWin Windows Service (`SERVICE_AUTO_START`).
         let mut bin_path = format!(
             "\"{}\" --service --ssh \"{}\" --data-dir \"{}\"",
             installed_exe.display(),
@@ -454,6 +619,7 @@ mod win {
             Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => {}
             Err(e) => return Err(e).context("StartServiceW failed"),
         }
+        rollback.disarm();
 
         eprintln!(
             "Installed and started service '{SERVICE_NAME}' (exe: {}, data dir: {}, ssh: {ssh_addr}).",
@@ -697,12 +863,19 @@ mod win {
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
                 if name.eq_ignore_ascii_case("gliff-win.exe") {
                     // SAFETY: Opening and terminating another gliff-win.exe instance during --install.
-                    let opened =
-                        unsafe { OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) };
+                    let opened = unsafe {
+                        OpenProcess(
+                            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                            false,
+                            entry.th32ProcessID,
+                        )
+                    };
                     if let Ok(h) = opened {
                         let _g = OwnedHandle(h);
-                        // SAFETY: Valid handle opened with PROCESS_TERMINATE.
+                        // SAFETY: Valid handle opened with PROCESS_TERMINATE | PROCESS_SYNCHRONIZE.
                         if unsafe { TerminateProcess(h, 0) }.is_ok() {
+                            // SAFETY: `h` has PROCESS_SYNCHRONIZE; wait up to 2s for exit.
+                            let _ = unsafe { WaitForSingleObject(h, 2000) };
                             count += 1;
                         }
                     }
@@ -774,9 +947,12 @@ mod win {
                 // SAFETY: All three handles are valid kernel handles.
                 let wait = unsafe { WaitForMultipleObjects(&handles, false, 2000) };
                 if wait == WAIT_OBJECT_0 {
-                    // Stop requested.
-                    // SAFETY: Terminating our own child worker on service stop.
+                    // Stop requested: terminate worker and wait for it to release
+                    // image handles before reporting SERVICE_STOPPED to SCM.
+                    // SAFETY: Terminating and awaiting our own child worker on service stop.
                     let _ = unsafe { TerminateProcess(proc_h.0, 0) };
+                    // SAFETY: `proc_h.0` is our live child process handle from CreateProcessAsUserW.
+                    let _ = unsafe { WaitForSingleObject(proc_h.0, 2000) };
                     break;
                 } else if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 2) {
                     // Child exited unexpectedly; wait briefly before restarting.
@@ -973,5 +1149,46 @@ mod win {
             let _ = unsafe { CloseHandle(pi.hThread) };
         }
         Ok(OwnedHandle(pi.hProcess))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_replace_handles_fresh_upgrade_and_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "gliff-win-svc-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let staged = dir.join("gliff-win.exe.new");
+        let target = dir.join("gliff-win.exe");
+        let backup = dir.join("gliff-win.exe.old");
+
+        // Fresh install (no existing target).
+        std::fs::write(&staged, b"v1").unwrap();
+        replace_binary_atomically(&staged, &target, &backup, Duration::from_secs(1)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+        assert!(!staged.exists());
+        assert!(!backup.exists());
+
+        // Upgrade over existing binary (cleans up backup).
+        std::fs::write(&staged, b"v2").unwrap();
+        replace_binary_atomically(&staged, &target, &backup, Duration::from_secs(1)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        assert!(!staged.exists());
+        assert!(!backup.exists());
+
+        // Failure with missing staged binary preserves existing target via rollback.
+        let err = replace_binary_atomically(&staged, &target, &backup, Duration::from_millis(50));
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        assert!(!backup.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
