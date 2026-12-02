@@ -1,0 +1,878 @@
+//! Windows clipboard bridge joining Win32 clipboard (`HWND_MESSAGE` +
+//! `AddClipboardFormatListener` + delayed rendering) to Gliff's
+//! `gliff_transport::clipboard::Transfers`.
+//!
+//! Supported formats:
+//! - UTF-8 text (`text/plain;charset=utf-8`, `text/plain`) <-> `CF_UNICODETEXT`
+//! - PNG images (`image/png`) <-> registered `"PNG"` format and `CF_DIB` fallback
+//! - Files (`text/uri-list`) <-> `CF_HDROP` (using `gliff_transport`'s disk spool)
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::sync::{mpsc, OnceCell};
+
+use gliff_proto::clipboard::{forwardable_mimes, local_mimes_for_offer, resolve_mime, MAX_ITEM};
+use gliff_proto::{ClipboardFile, ClipboardItem, ClipboardMsg};
+use gliff_transport::clipboard::files::{
+    fetch_files, list_files, open_source, retire, LocalFiles, Spool,
+};
+use gliff_transport::clipboard::progress::{describe_files, describe_mime, Jobs};
+use gliff_transport::clipboard::{ChunkSink, ChunkSource, Event, TransferError, Transfers};
+
+use crate::platform::LocalClipboardEvent;
+
+/// Maximum time a synchronous Windows `WM_RENDERFORMAT` waits for the Linux
+/// peer to stream clipboard data back.
+const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct LocalOffer {
+    serial: u32,
+    mime_types: Vec<String>,
+    files: LocalFiles,
+}
+
+#[derive(Default)]
+struct RemoteOffer {
+    serial: u32,
+    files: Vec<ClipboardFile>,
+    spooled: Rc<OnceCell<Vec<PathBuf>>>,
+    spool: Option<Rc<Spool>>,
+}
+
+/// Asynchronous bridge living on the session's `LocalSet` runtime.
+pub struct Bridge {
+    transfers: Transfers,
+    jobs: Jobs,
+    backend: Option<WinClipboard>,
+    local: Rc<RefCell<LocalOffer>>,
+    remote: Rc<RefCell<RemoteOffer>>,
+    selection_gen: Rc<Cell<u64>>,
+}
+
+impl Bridge {
+    pub fn new(transfers: Transfers, jobs: Jobs, backend: Option<WinClipboard>) -> Self {
+        Self {
+            transfers,
+            jobs,
+            backend,
+            local: Rc::default(),
+            remote: Rc::default(),
+            selection_gen: Rc::new(Cell::new(0)),
+        }
+    }
+
+    /// Handle a clipboard protocol message from the Gliff client.
+    pub fn on_peer_msg(&self, msg: ClipboardMsg, payload: Bytes) {
+        match self.transfers.on_msg(msg, payload) {
+            Some(Event::Offer {
+                serial,
+                mime_types,
+                files,
+            }) => self.on_remote_offer(serial, mime_types, files),
+            Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
+            None => {}
+        }
+    }
+
+    /// Handle an event from the Win32 clipboard thread.
+    pub fn on_local_event(&self, ev: LocalClipboardEvent) {
+        match ev {
+            LocalClipboardEvent::Changed { mime_types, files } => {
+                self.on_local_changed(mime_types, files);
+            }
+            LocalClipboardEvent::RenderRequest { mime_type, reply } => {
+                self.on_render_mime(mime_type, reply);
+            }
+            LocalClipboardEvent::RenderFilesRequest { reply } => {
+                self.on_render_files(reply);
+            }
+        }
+    }
+
+    fn on_remote_offer(&self, serial: u32, mime_types: Vec<String>, files: Vec<ClipboardFile>) {
+        let advertise = local_mimes_for_offer(&mime_types, !files.is_empty());
+        let previous = std::mem::replace(
+            &mut *self.remote.borrow_mut(),
+            RemoteOffer {
+                serial,
+                files,
+                ..RemoteOffer::default()
+            },
+        );
+        if let Some(spool) = previous.spool {
+            retire(spool);
+        }
+        if let Some(backend) = &self.backend {
+            backend.advertise(advertise);
+        }
+    }
+
+    fn on_local_changed(&self, mime_types: Vec<String>, file_paths: Vec<PathBuf>) {
+        let gen = self.selection_gen.get() + 1;
+        self.selection_gen.set(gen);
+        {
+            let mut local = self.local.borrow_mut();
+            local.serial = gen as u32;
+            local.mime_types = mime_types.clone();
+            local.files = LocalFiles::default();
+        }
+        let offered = forwardable_mimes(&mime_types);
+        let transfers = self.transfers.clone();
+        let local = self.local.clone();
+        let selection_gen = self.selection_gen.clone();
+        tokio::task::spawn_local(async move {
+            let files = if file_paths.is_empty() {
+                LocalFiles::default()
+            } else {
+                match tokio::task::spawn_blocking(move || list_files(&file_paths)).await {
+                    Ok(Ok(f)) => f,
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "clipboard files not offered");
+                        LocalFiles::default()
+                    }
+                    Err(_) => LocalFiles::default(),
+                }
+            };
+            if selection_gen.get() != gen {
+                return;
+            }
+            let entries = files.entries.clone();
+            local.borrow_mut().files = files;
+            let _ = transfers
+                .send(ClipboardMsg::Offer {
+                    serial: gen as u32,
+                    mime_types: offered,
+                    files: entries,
+                })
+                .await;
+        });
+    }
+
+    fn on_request(&self, id: u32, serial: u32, item: ClipboardItem) {
+        let Some(backend) = &self.backend else {
+            self.transfers.refuse(id);
+            return;
+        };
+        if serial != self.local.borrow().serial {
+            tracing::debug!(id, serial, "clipboard request against a replaced offer");
+            self.transfers.refuse(id);
+            return;
+        }
+        match item {
+            ClipboardItem::Mime(requested) => {
+                let actual = {
+                    let local = self.local.borrow();
+                    resolve_mime(&requested, &local.mime_types).map(str::to_owned)
+                };
+                let Some(actual) = actual else {
+                    self.transfers.refuse(id);
+                    return;
+                };
+                match backend.read_mime(&actual) {
+                    Ok(Some(bytes)) => {
+                        self.transfers.serve(id, BytesSource::new(bytes));
+                    }
+                    Ok(None) => self.transfers.refuse(id),
+                    Err(e) => {
+                        tracing::warn!(id, error = %e, "win32 clipboard read failed");
+                        self.transfers.refuse(id);
+                    }
+                }
+            }
+            ClipboardItem::File(_) => {
+                let Some(path) = self.local.borrow().files.path_for(&item).map(PathBuf::from)
+                else {
+                    self.transfers.refuse(id);
+                    return;
+                };
+                let transfers = self.transfers.clone();
+                tokio::task::spawn_local(async move {
+                    match open_source(&path).await {
+                        Ok(src) => transfers.serve(id, src),
+                        Err(e) => {
+                            tracing::warn!(id, path = %path.display(), error = %e, "clipboard file open failed");
+                            transfers.refuse(id);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn on_render_mime(&self, mime_type: String, reply: std_mpsc::SyncSender<Option<Vec<u8>>>) {
+        let serial = self.remote.borrow().serial;
+        if serial == 0 {
+            let _ = reply.send(None);
+            return;
+        }
+        let transfers = self.transfers.clone();
+        self.jobs
+            .run(describe_mime(&mime_type), None, |meter| async move {
+                let buf = Rc::new(RefCell::new(Vec::new()));
+                let sink = VecSink::new(buf.clone(), MAX_ITEM as usize);
+                let res = tokio::time::timeout(
+                    RENDER_TIMEOUT,
+                    transfers.fetch(
+                        ClipboardItem::Mime(mime_type),
+                        serial,
+                        meter.wrap(sink),
+                        Some(MAX_ITEM),
+                    ),
+                )
+                .await;
+                match res {
+                    Ok(Ok(_)) => {
+                        let data = std::mem::take(&mut *buf.borrow_mut());
+                        let _ = reply.send(Some(data));
+                        Ok(())
+                    }
+                    Ok(Err(e)) => {
+                        let _ = reply.send(None);
+                        Err(e)
+                    }
+                    Err(_) => {
+                        let _ = reply.send(None);
+                        Err(TransferError::Timeout)
+                    }
+                }
+            });
+    }
+
+    fn on_render_files(&self, reply: std_mpsc::SyncSender<Option<Vec<PathBuf>>>) {
+        let (serial, files, spooled, spool) = {
+            let mut r = self.remote.borrow_mut();
+            if r.serial == 0 || r.files.is_empty() {
+                let _ = reply.send(None);
+                return;
+            }
+            if r.spool.is_none() {
+                match Spool::create() {
+                    Ok(s) => r.spool = Some(Rc::new(s)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "clipboard spool dir");
+                        let _ = reply.send(None);
+                        return;
+                    }
+                }
+            }
+            (
+                r.serial,
+                r.files.clone(),
+                r.spooled.clone(),
+                r.spool.clone().expect("just created"),
+            )
+        };
+        let transfers = self.transfers.clone();
+        let (label, total) = describe_files(&files);
+        self.jobs.run(label, total, |meter| async move {
+            match spooled
+                .get_or_try_init(|| fetch_files(&transfers, &files, serial, &spool, &meter))
+                .await
+            {
+                Ok(paths) => {
+                    let _ = reply.send(Some(paths.clone()));
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = reply.send(None);
+                    Err(e)
+                }
+            }
+        });
+    }
+}
+
+/// In-memory [`ChunkSource`] backed by `Bytes`.
+struct BytesSource {
+    data: Bytes,
+}
+
+impl BytesSource {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data: Bytes::from(data),
+        }
+    }
+}
+
+impl ChunkSource for BytesSource {
+    async fn next(&mut self) -> std::io::Result<Option<Bytes>> {
+        if self.data.is_empty() {
+            return Ok(None);
+        }
+        let n = self.data.len().min(gliff_proto::clipboard::CHUNK);
+        Ok(Some(self.data.split_to(n)))
+    }
+}
+
+/// In-memory [`ChunkSink`] capped at `max_bytes`.
+struct VecSink {
+    buf: Rc<RefCell<Vec<u8>>>,
+    max_bytes: usize,
+}
+
+impl VecSink {
+    fn new(buf: Rc<RefCell<Vec<u8>>>, max_bytes: usize) -> Self {
+        Self { buf, max_bytes }
+    }
+}
+
+impl ChunkSink for VecSink {
+    async fn write(&mut self, chunk: Bytes) -> std::io::Result<()> {
+        let mut buf = self.buf.borrow_mut();
+        if buf.len().saturating_add(chunk.len()) > self.max_bytes {
+            return Err(std::io::Error::other("clipboard item exceeds size limit"));
+        }
+        buf.extend_from_slice(&chunk);
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Convert UTF-8 text to Windows UTF-16LE with CRLF line endings + NUL terminator.
+pub fn utf8_to_win16(text: &[u8]) -> Vec<u16> {
+    let s = String::from_utf8_lossy(text);
+    let mut out = Vec::with_capacity(s.len() + 1);
+    let mut prev_cr = false;
+    for ch in s.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r' as u16);
+        }
+        let mut enc = [0u16; 2];
+        out.extend_from_slice(ch.encode_utf16(&mut enc));
+        prev_cr = ch == '\r';
+    }
+    out.push(0);
+    out
+}
+
+/// Convert Windows UTF-16LE (NUL-terminated) to UTF-8 with LF line endings.
+pub fn win16_to_utf8(wide: &[u16]) -> Vec<u8> {
+    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let s = String::from_utf16_lossy(&wide[..end]);
+    s.replace("\r\n", "\n").into_bytes()
+}
+
+// ============================================================================
+// Platform-specific Win32 clipboard thread
+// ============================================================================
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    use anyhow::{Context, Result};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::DataExchange::{
+        AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+        TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
+        WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+    };
+
+    const WM_GLIFF_OFFER: u32 = WM_APP + 1;
+    const WM_GLIFF_READ: u32 = WM_APP + 2;
+    const WM_GLIFF_QUIT: u32 = WM_APP + 3;
+
+    struct OfferCmd {
+        mimes: Vec<String>,
+    }
+
+    struct ReadCmd {
+        mime: String,
+        reply: std_mpsc::SyncSender<Result<Option<Vec<u8>>>>,
+    }
+
+    struct WindowState {
+        tx: mpsc::UnboundedSender<LocalClipboardEvent>,
+        png_fmt: u32,
+        /// Sequence number immediately after WE wrote the clipboard, used as loop guard.
+        own_seq: Arc<AtomicU32>,
+        /// Which mime types we currently advertise for delayed rendering.
+        offered_text: bool,
+        offered_png: bool,
+        offered_files: bool,
+    }
+
+    pub struct WinClipboard {
+        hwnd: isize,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WinClipboard {
+        pub fn start(tx: mpsc::UnboundedSender<LocalClipboardEvent>) -> Result<Self> {
+            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<isize>>(1);
+            let thread = std::thread::Builder::new()
+                .name("gliff-win-clipboard".into())
+                .spawn(move || run_clipboard_thread(tx, ready_tx))
+                .context("spawn win32 clipboard thread")?;
+            let hwnd = ready_rx
+                .recv()
+                .context("clipboard thread exited before creating window")??;
+            Ok(Self {
+                hwnd,
+                thread: Some(thread),
+            })
+        }
+
+        pub fn advertise(&self, mimes: Vec<String>) {
+            let boxed = Box::into_raw(Box::new(OfferCmd { mimes }));
+            // SAFETY: Posting owned heap pointer to our message-only window which frees it.
+            let ok = unsafe {
+                PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    WM_GLIFF_OFFER,
+                    WPARAM(0),
+                    LPARAM(boxed as isize),
+                )
+            };
+            if ok.is_err() {
+                // SAFETY: Message not queued; reclaim allocation.
+                unsafe { drop(Box::from_raw(boxed)) };
+            }
+        }
+
+        pub fn read_mime(&self, mime: &str) -> Result<Option<Vec<u8>>> {
+            let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+            let boxed = Box::into_raw(Box::new(ReadCmd {
+                mime: mime.to_owned(),
+                reply: reply_tx,
+            }));
+            // SAFETY: Posting owned heap pointer to our message-only window which frees it.
+            let ok = unsafe {
+                PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    WM_GLIFF_READ,
+                    WPARAM(0),
+                    LPARAM(boxed as isize),
+                )
+            };
+            if ok.is_err() {
+                // SAFETY: Message not queued; reclaim allocation.
+                unsafe { drop(Box::from_raw(boxed)) };
+                return Ok(None);
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => res,
+                Err(_) => Ok(None),
+            }
+        }
+    }
+
+    impl Drop for WinClipboard {
+        fn drop(&mut self) {
+            // SAFETY: Asking our message-only window to close and exit its message loop.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.hwnd as *mut _)),
+                    WM_GLIFF_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn run_clipboard_thread(
+        tx: mpsc::UnboundedSender<LocalClipboardEvent>,
+        ready_tx: std_mpsc::SyncSender<Result<isize>>,
+    ) {
+        let class_name = w!("GliffWinClipboardClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        // SAFETY: Registering a simple message-only window class on this thread.
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+
+        // SAFETY: RegisterClipboardFormatW is safe with a NUL-terminated wide string.
+        let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+
+        let state = Box::into_raw(Box::new(WindowState {
+            tx,
+            png_fmt,
+            own_seq: Arc::new(AtomicU32::new(0)),
+            offered_text: false,
+            offered_png: false,
+            offered_files: false,
+        }));
+
+        // SAFETY: Creating a message-only window (HWND_MESSAGE) owned by this thread.
+        let hwnd = match unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class_name,
+                w!("gliff-win-clipboard"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(e) => {
+                // SAFETY: Window creation failed; free state allocation.
+                unsafe { drop(Box::from_raw(state)) };
+                let _ = ready_tx.send(Err(anyhow::anyhow!("CreateWindowExW failed: {e}")));
+                return;
+            }
+        };
+
+        // SAFETY: Storing our WindowState pointer in GWLP_USERDATA for wnd_proc.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            let _ = AddClipboardFormatListener(hwnd);
+        }
+        let _ = ready_tx.send(Ok(hwnd.0 as isize));
+
+        let mut msg = MSG::default();
+        // SAFETY: Standard Win32 message loop for this thread's message-only window.
+        unsafe {
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = RemoveClipboardFormatListener(hwnd);
+            drop(Box::from_raw(state));
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: GWLP_USERDATA holds our WindowState pointer until WM_DESTROY completes.
+        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
+        if state_ptr.is_null() {
+            // SAFETY: Forwarding messages before GWLP_USERDATA is initialized.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        // SAFETY: Single-threaded Win32 window procedure has exclusive access to state.
+        let state = unsafe { &mut *state_ptr };
+
+        match msg {
+            WM_CLIPBOARDUPDATE => {
+                // SAFETY: Querying current clipboard sequence number.
+                let seq = unsafe { GetClipboardSequenceNumber() };
+                if seq != 0 && seq == state.own_seq.load(Ordering::Acquire) {
+                    return LRESULT(0);
+                }
+                handle_local_clipboard_update(hwnd, state);
+                LRESULT(0)
+            }
+            WM_GLIFF_OFFER => {
+                // SAFETY: Reclaiming Box<OfferCmd> passed via PostMessageW.
+                let cmd = unsafe { Box::from_raw(lparam.0 as *mut OfferCmd) };
+                handle_offer(hwnd, state, &cmd.mimes);
+                LRESULT(0)
+            }
+            WM_GLIFF_READ => {
+                // SAFETY: Reclaiming Box<ReadCmd> passed via PostMessageW.
+                let cmd = unsafe { Box::from_raw(lparam.0 as *mut ReadCmd) };
+                let res = read_clipboard_mime(hwnd, state.png_fmt, &cmd.mime);
+                let _ = cmd.reply.send(res);
+                LRESULT(0)
+            }
+            WM_RENDERFORMAT => {
+                let fmt = wparam.0 as u32;
+                handle_render_format(state, fmt);
+                LRESULT(0)
+            }
+            WM_RENDERALLFORMATS => {
+                // Best-effort: skip rendering all formats on shutdown to avoid blocking exit.
+                LRESULT(0)
+            }
+            WM_GLIFF_QUIT => {
+                // SAFETY: Destroying our own message-only window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: Ending this thread's GetMessageW loop.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            _ => {
+                // SAFETY: Default window message processing.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    fn handle_offer(hwnd: HWND, state: &mut WindowState, mimes: &[String]) {
+        let has_text = mimes
+            .iter()
+            .any(|m| m == "text/plain;charset=utf-8" || m == "text/plain");
+        let has_png = mimes.iter().any(|m| m == "image/png");
+        let has_files = mimes.iter().any(|m| m == "text/uri-list");
+
+        state.offered_text = has_text;
+        state.offered_png = has_png;
+        state.offered_files = has_files;
+
+        if !has_text && !has_png && !has_files {
+            return;
+        }
+        // SAFETY: Standard Win32 OpenClipboard / EmptyClipboard / delayed SetClipboardData sequence.
+        unsafe {
+            if OpenClipboard(Some(hwnd)).is_err() {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if has_text {
+                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, None);
+            }
+            if has_png && state.png_fmt != 0 {
+                let _ = SetClipboardData(state.png_fmt, None);
+            }
+            if has_files {
+                let _ = SetClipboardData(CF_HDROP.0 as u32, None);
+            }
+            let _ = CloseClipboard();
+            state
+                .own_seq
+                .store(GetClipboardSequenceNumber(), Ordering::Release);
+        }
+    }
+
+    fn handle_render_format(state: &mut WindowState, fmt: u32) {
+        if fmt == CF_UNICODETEXT.0 as u32 && state.offered_text {
+            let (tx, rx) = std_mpsc::sync_channel(1);
+            let _ = state.tx.send(LocalClipboardEvent::RenderRequest {
+                mime_type: "text/plain;charset=utf-8".into(),
+                reply: tx,
+            });
+            if let Ok(Some(bytes)) = rx.recv_timeout(RENDER_TIMEOUT) {
+                let wide = utf8_to_win16(&bytes);
+                let raw: &[u8] =
+                    // SAFETY: u16 slice reinterpreted as little-endian bytes for GlobalAlloc.
+                    unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+                put_hglobal(fmt, raw);
+            }
+        } else if fmt == state.png_fmt && state.png_fmt != 0 && state.offered_png {
+            let (tx, rx) = std_mpsc::sync_channel(1);
+            let _ = state.tx.send(LocalClipboardEvent::RenderRequest {
+                mime_type: "image/png".into(),
+                reply: tx,
+            });
+            if let Ok(Some(bytes)) = rx.recv_timeout(RENDER_TIMEOUT) {
+                put_hglobal(fmt, &bytes);
+            }
+        } else if fmt == CF_HDROP.0 as u32 && state.offered_files {
+            let (tx, rx) = std_mpsc::sync_channel(1);
+            let _ = state
+                .tx
+                .send(LocalClipboardEvent::RenderFilesRequest { reply: tx });
+            if let Ok(Some(paths)) = rx.recv_timeout(RENDER_TIMEOUT) {
+                let drop_bytes = build_dropfiles(&paths);
+                put_hglobal(fmt, &drop_bytes);
+            }
+        }
+    }
+
+    fn put_hglobal(fmt: u32, data: &[u8]) {
+        // SAFETY: Allocating movable HGLOBAL, copying bytes, and handing ownership to Windows clipboard.
+        unsafe {
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else {
+                return;
+            };
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                return;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
+        }
+    }
+
+    fn build_dropfiles(paths: &[PathBuf]) -> Vec<u8> {
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let df = DROPFILES {
+            pFiles: header_size as u32,
+            pt: Default::default(),
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        let mut out = Vec::with_capacity(header_size + 256);
+        // SAFETY: DROPFILES is a POD Win32 struct.
+        let hdr = unsafe {
+            std::slice::from_raw_parts((&df as *const DROPFILES).cast::<u8>(), header_size)
+        };
+        out.extend_from_slice(hdr);
+        for p in paths {
+            for u in p.as_os_str().encode_wide() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+        // Double NUL terminator.
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn handle_local_clipboard_update(hwnd: HWND, state: &mut WindowState) {
+        let mut mimes = Vec::new();
+        let mut files = Vec::new();
+        // SAFETY: Checking available clipboard formats and reading CF_HDROP paths if present.
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+                mimes.push("text/plain;charset=utf-8".into());
+                mimes.push("text/plain".into());
+            }
+            if state.png_fmt != 0 && IsClipboardFormatAvailable(state.png_fmt).is_ok() {
+                mimes.push("image/png".into());
+            }
+            if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+                if OpenClipboard(Some(hwnd)).is_ok() {
+                    if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
+                        let hdrop = HDROP(handle.0);
+                        let count = DragQueryFileW(hdrop, u32::MAX, None);
+                        for i in 0..count {
+                            let len = DragQueryFileW(hdrop, i, None);
+                            if len > 0 {
+                                let mut buf = vec![0u16; len as usize + 1];
+                                let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                                if written > 0 {
+                                    let os = OsString::from_wide(&buf[..written as usize]);
+                                    files.push(PathBuf::from(os));
+                                }
+                            }
+                        }
+                    }
+                    let _ = CloseClipboard();
+                }
+                if !files.is_empty() {
+                    mimes.push("text/uri-list".into());
+                }
+            }
+        }
+        if !mimes.is_empty() {
+            let _ = state.tx.send(LocalClipboardEvent::Changed {
+                mime_types: mimes,
+                files,
+            });
+        }
+    }
+
+    fn read_clipboard_mime(hwnd: HWND, png_fmt: u32, mime: &str) -> Result<Option<Vec<u8>>> {
+        let fmt = if mime == "text/plain;charset=utf-8" || mime == "text/plain" {
+            CF_UNICODETEXT.0 as u32
+        } else if mime == "image/png" && png_fmt != 0 {
+            png_fmt
+        } else {
+            return Ok(None);
+        };
+        // SAFETY: Opening clipboard, locking HGLOBAL handle, copying bytes, closing clipboard.
+        unsafe {
+            if OpenClipboard(Some(hwnd)).is_err() {
+                return Ok(None);
+            }
+            let result = (|| -> Option<Vec<u8>> {
+                let handle = GetClipboardData(fmt).ok()?;
+                let hglobal = HGLOBAL(handle.0);
+                let size = GlobalSize(hglobal);
+                if size == 0 {
+                    return None;
+                }
+                let ptr = GlobalLock(hglobal);
+                if ptr.is_null() {
+                    return None;
+                }
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+                let _ = GlobalUnlock(hglobal);
+                if fmt == CF_UNICODETEXT.0 as u32 {
+                    let u16s: Vec<u16> = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
+                        .collect();
+                    Some(win16_to_utf8(&u16s))
+                } else {
+                    Some(bytes)
+                }
+            })();
+            let _ = CloseClipboard();
+            Ok(result)
+        }
+    }
+
+    #[allow(dead_code)]
+    fn _unused(_: PCWSTR) {}
+}
+
+#[cfg(not(windows))]
+mod win_impl {
+    use super::*;
+    use anyhow::Result;
+
+    pub struct WinClipboard;
+
+    impl WinClipboard {
+        pub fn start(_tx: mpsc::UnboundedSender<LocalClipboardEvent>) -> Result<Self> {
+            anyhow::bail!("Win32 clipboard is only available on Windows")
+        }
+
+        pub fn advertise(&self, _mimes: Vec<String>) {}
+
+        pub fn read_mime(&self, _mime: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+}
+
+pub use win_impl::WinClipboard;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_win16_roundtrip_normalizes_newlines() {
+        let input = b"hola\nmundo\r\nlinea 3 \xc3\xb1";
+        let w = utf8_to_win16(input);
+        assert_eq!(*w.last().unwrap(), 0);
+        let back = win16_to_utf8(&w);
+        assert_eq!(back, b"hola\nmundo\nlinea 3 \xc3\xb1");
+    }
+}

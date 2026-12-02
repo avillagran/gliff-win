@@ -1,0 +1,61 @@
+[package]
+name = "gliff-win"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native Windows server implementing the Gliff remote desktop protocol (4:4:4 GPU + CPU fallback + embedded SSH)"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[dependencies]
+# Core Gliff protocol, transport, and software fallback crates from upstream omacom/gliff
+gliff-proto = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
+gliff-transport = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
+gliff-sw = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
+
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "sync", "time", "io-std", "fs"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+png = "0.17"
+dirs = "6"
+
+# Embedded SSH server (pure Rust + ring, no OpenSSL / no WSL / no Windows OpenSSH required)
+russh = { version = "0.63", default-features = false, features = ["ring", "rsa"] }
+rand = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.61"
