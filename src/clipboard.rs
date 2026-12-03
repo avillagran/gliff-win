@@ -668,8 +668,9 @@ mod win_impl {
             let _ = RegisterClassW(&wc);
         }
 
-        // SAFETY: RegisterClipboardFormatW is safe with NUL-terminated wide strings.
+        // SAFETY: RegisterClipboardFormatW is safe with a NUL-terminated wide string.
         let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        // SAFETY: RegisterClipboardFormatW is safe with a NUL-terminated wide string.
         let own_fmt = unsafe { RegisterClipboardFormatW(w!("GliffOwnSource")) };
 
         let state = Box::into_raw(Box::new(WindowState {
