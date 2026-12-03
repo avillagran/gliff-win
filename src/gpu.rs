@@ -1,5 +1,59 @@
 //! D3D11 color conversion and Media Foundation hardware H.264 encoding.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Maximum simultaneous hardware H.264 MFT sessions gliff-win will open
+/// process-wide. Consumer GPUs cap concurrent hardware encode sessions (e.g.
+/// NVIDIA GeForce caps NVENC sessions and shares one NVENC engine with OBS),
+/// so keeping gliff-win within 4 sessions (up to 2 monitors in 4:4:4 or 4 in
+/// 4:2:0) guarantees local apps like OBS always keep free hardware encoder
+/// capacity.
+pub const MAX_HW_ENCODERS: usize = 4;
+
+static ACTIVE_HW_ENCODERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Return `(active, max)` hardware encoder MFT sessions currently reserved.
+pub fn hw_encoder_usage() -> (usize, usize) {
+    (ACTIVE_HW_ENCODERS.load(Ordering::Acquire), MAX_HW_ENCODERS)
+}
+
+/// How many hardware encoder MFT slots are currently available under the cap.
+pub fn available_hw_encoders() -> usize {
+    MAX_HW_ENCODERS.saturating_sub(ACTIVE_HW_ENCODERS.load(Ordering::Acquire))
+}
+
+/// RAII reservation of one hardware encoder MFT session against
+/// [`MAX_HW_ENCODERS`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct HwEncoderSlot;
+
+impl HwEncoderSlot {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_HW_ENCODERS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_HW_ENCODERS {
+                return None;
+            }
+            match ACTIVE_HW_ENCODERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HwEncoderSlot {
+    fn drop(&mut self) {
+        ACTIVE_HW_ENCODERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[cfg(not(windows))]
 mod unsupported {
     use anyhow::{bail, Result};
@@ -1069,6 +1123,7 @@ mod windows_gpu {
         can_reuse_input: bool,
         is_aux: bool,
         header: SequenceHeader,
+        _slot: super::HwEncoderSlot,
     }
 
     impl MftEncoder {
@@ -1077,6 +1132,13 @@ mod windows_gpu {
             settings: &EncoderSettings,
             is_aux: bool,
         ) -> Result<Self> {
+            let mut slot = Some(super::HwEncoderSlot::try_acquire().ok_or_else(|| {
+                anyhow!(
+                    "hardware H.264 encoder limit reached ({}/{} active; reserving GPU headroom for local apps)",
+                    super::MAX_HW_ENCODERS,
+                    super::MAX_HW_ENCODERS
+                )
+            })?);
             // Enumerate separately for each stream: IMFActivate can cache one object.
             let candidates = hardware_encoders()?;
             let mut failure = anyhow!("no hardware H.264 Media Foundation encoder was found");
@@ -1091,8 +1153,9 @@ mod windows_gpu {
                     });
                 match active
                     .context("activating the hardware H.264 MFT")
-                    .and_then(|active| Self::initialize(active, manager, settings, is_aux))
-                {
+                    .and_then(|active| {
+                        Self::initialize(active, manager, settings, is_aux, &mut slot)
+                    }) {
                     Ok(encoder) => return Ok(encoder),
                     Err(error) => {
                         tracing::debug!(%error, "hardware H.264 MFT candidate failed");
@@ -1108,6 +1171,7 @@ mod windows_gpu {
             manager: &IMFDXGIDeviceManager,
             settings: &EncoderSettings,
             is_aux: bool,
+            slot: &mut Option<super::HwEncoderSlot>,
         ) -> Result<Self> {
             let transform = &active.transform;
             let manager_unknown: IUnknown = manager.cast()?;
@@ -1211,13 +1275,15 @@ mod windows_gpu {
                     } else {
                         "default"
                     };
-                    // Aux stream carries only high-frequency 4:4:4 chroma residual
-                    // (95% neutral gray), so a slightly leaner quality/QP target cuts
-                    // NVENC load and network traffic significantly with zero visible loss.
+                    // Use a fast single-pass hardware preset (low QualityVsSpeed)
+                    // so NVENC/AMF/QSV never invoke CUDA/3D lookahead or multi-pass
+                    // analysis that competes with OBS or games. High profile + CABAC
+                    // at QP 10..24 keeps desktop text razor-sharp at a fraction of
+                    // the GPU load; aux carries only 4:4:4 chroma residual.
                     let (target_qvs, target_quality, target_min_qp, target_max_qp) = if is_aux {
-                        (40, 85, 10, 24)
+                        (0, 75, 14, 28)
                     } else {
-                        (50, 95, 4, 18)
+                        (15, 85, 10, 24)
                     };
                     let qvs = set_codec_u32(codec, &CODECAPI_AVEncCommonQualityVsSpeed, target_qvs)
                         .is_ok();
@@ -1240,7 +1306,7 @@ mod windows_gpu {
                     (rc_mode, low_lat, cabac, qvs, quality, min_qp, max_qp, gop)
                 };
 
-            let init_bitrate = settings.bitrate.max(25_000_000);
+            let init_bitrate = settings.bitrate.clamp(8_000_000, 20_000_000);
             let pre = apply_codec_props(&codec, init_bitrate);
 
             // Negotiate High profile first (enables 8x8 DCT + CABAC for crisp
@@ -1300,9 +1366,22 @@ mod windows_gpu {
                 "H.264 hardware MFT configured"
             );
 
+            // SAFETY: Both media types are configured and the transform remains on the worker.
+            unsafe {
+                active
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                active
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            }
+            let mut events = events.map(AsyncEvents::new);
+            if let Some(events) = &mut events {
+                events.arm()?;
+            }
             let mut encoder = Self {
                 codec,
-                events: events.map(AsyncEvents::new),
+                events,
                 active,
                 input_id: input_id[0],
                 output_id: output_id[0],
@@ -1311,22 +1390,9 @@ mod windows_gpu {
                     != 0,
                 is_aux,
                 header: SequenceHeader::default(),
+                _slot: slot.take().expect("slot reserved before initialize"),
             };
             encoder.refresh_header();
-            // SAFETY: Both media types are configured and the transform remains on the worker.
-            unsafe {
-                encoder
-                    .active
-                    .transform
-                    .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-                encoder
-                    .active
-                    .transform
-                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            }
-            if let Some(events) = &mut encoder.events {
-                events.arm()?;
-            }
             Ok(encoder)
         }
 
@@ -1343,17 +1409,17 @@ mod windows_gpu {
             // (leaner target on the chroma-residual aux stream).
             let (quality, max_qp) = if self.is_aux {
                 match bitrate {
-                    b if b >= 6_000_000 => (85, 24),
-                    b if b >= 2_500_000 => (80, 26),
-                    b if b >= 1_000_000 => (75, 30),
-                    _ => (65, 34),
+                    b if b >= 6_000_000 => (75, 28),
+                    b if b >= 2_500_000 => (70, 30),
+                    b if b >= 1_000_000 => (65, 34),
+                    _ => (58, 38),
                 }
             } else {
                 match bitrate {
-                    b if b >= 6_000_000 => (95, 18),
-                    b if b >= 2_500_000 => (90, 22),
-                    b if b >= 1_000_000 => (80, 26),
-                    _ => (70, 32),
+                    b if b >= 6_000_000 => (85, 24),
+                    b if b >= 2_500_000 => (80, 26),
+                    b if b >= 1_000_000 => (75, 30),
+                    _ => (68, 34),
                 }
             };
             let _ = set_codec_u32(&self.codec, &CODECAPI_AVEncCommonQuality, quality);

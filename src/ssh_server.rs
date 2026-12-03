@@ -582,12 +582,17 @@ impl Handler for ClientHandler {
             let mut text = String::new();
             if trimmed == "status" {
                 let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".into());
+                let hub = crate::stream_hub::stats();
                 text.push_str(&format!(
-                    "gliff-win {} (pid={}, elevated={}, user={})\n",
+                    "gliff-win {} (pid={}, elevated={}, user={}, streams={}, clients={}, hw_encoders={}/{})\n",
                     env!("CARGO_PKG_VERSION"),
                     std::process::id(),
                     crate::platform::is_elevated(),
                     user,
+                    hub.streams,
+                    hub.subscribers,
+                    hub.hw_encoders,
+                    hub.max_hw_encoders,
                 ));
             }
             let (out, code) = match list_monitors() {

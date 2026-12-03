@@ -21,9 +21,10 @@ float luma(float3 c)     { return (16.0  + 0.1826 * c.r + 0.6142 * c.g + 0.0620 
 float chroma_u(float3 c) { return (128.0 - 0.1006 * c.r - 0.3386 * c.g + 0.4392 * c.b) / 255.0; }
 float chroma_v(float3 c) { return (128.0 + 0.4392 * c.r - 0.3989 * c.g - 0.0403 * c.b) / 255.0; }
 
-float3 sample_px(int x, int y) {
-    uint src_w, src_h;
-    src.GetDimensions(src_w, src_h);
+float3 load_px(int x, int y, uint src_w, uint src_h, bool exact) {
+    if (exact) {
+        return src.Load(int3(clamp(x, 0, (int)src_w - 1), clamp(y, 0, (int)src_h - 1), 0)).rgb * 255.0;
+    }
     float2 uv = (float2(clamp(x, 0, width - 1), clamp(y, 0, height - 1)) + 0.5) / float2(width, height);
     // Match split.comp: crop odd source dimensions to even before sampling.
     uint even_w = src_w & ~1u;
@@ -43,10 +44,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    float3 c00 = sample_px(x, y);
-    float3 c10 = sample_px(x + 1, y);
-    float3 c01 = sample_px(x, y + 1);
-    float3 c11 = sample_px(x + 1, y + 1);
+    uint src_w, src_h;
+    src.GetDimensions(src_w, src_h);
+    bool exact = (src_w == (uint)width && src_h == (uint)height);
+
+    float3 c00 = load_px(x, y, src_w, src_h, exact);
+    float3 c10 = load_px(x + 1, y, src_w, src_h, exact);
+    float3 c01 = load_px(x, y + 1, src_w, src_h, exact);
+    float3 c11 = load_px(x + 1, y + 1, src_w, src_h, exact);
 
     main_y[int2(x, y)]         = luma(c00);
     main_y[int2(x + 1, y)]     = luma(c10);

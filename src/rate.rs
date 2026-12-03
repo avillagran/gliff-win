@@ -394,6 +394,7 @@ impl Ladder {
         &LEVELS[self.index]
     }
 
+    #[allow(dead_code)]
     pub fn index(&self) -> usize {
         self.index
     }

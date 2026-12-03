@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use bytes::Bytes;
 use gliff_proto::ServerMsg;
 use gliff_transport::Framed;
 use tokio::io::AsyncWrite;
@@ -17,7 +18,7 @@ use tokio::task::JoinHandle;
 /// entries a newer one supersedes are dropped rather than queued behind it.
 #[derive(Default)]
 struct Queue {
-    packets: VecDeque<(ServerMsg, Vec<Vec<u8>>)>,
+    packets: VecDeque<(ServerMsg, Vec<Bytes>)>,
 }
 
 impl Queue {
@@ -30,7 +31,7 @@ impl Queue {
             .any(|(msg, _)| matches!(msg, ServerMsg::VideoFrame { .. }))
     }
 
-    fn push(&mut self, msg: ServerMsg, payloads: Vec<Vec<u8>>) {
+    fn push(&mut self, msg: ServerMsg, payloads: Vec<Bytes>) {
         match &msg {
             ServerMsg::VideoFrame { .. } => debug_assert!(self.video_ready()),
             ServerMsg::StreamConfig { .. } => {
@@ -97,7 +98,7 @@ impl Writer {
                         notify.notified().await;
                         continue;
                     };
-                    let parts: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+                    let parts: Vec<&[u8]> = payloads.iter().map(Bytes::as_ref).collect();
                     let begin = Instant::now();
                     let result = framed.write_msg_with_payloads(&msg, &parts).await;
                     let elapsed = begin.elapsed();
@@ -124,7 +125,7 @@ impl Writer {
     }
 
     /// Enqueue a message without blocking.
-    pub fn send(&self, msg: ServerMsg, payloads: Vec<Vec<u8>>) {
+    pub fn send(&self, msg: ServerMsg, payloads: Vec<Bytes>) {
         self.queue.borrow_mut().push(msg, payloads);
         self.notify.notify_one();
     }
@@ -147,7 +148,7 @@ mod tests {
     use gliff_proto::{ChromaMode, Codec, VideoPipeline};
     use tokio::task::LocalSet;
 
-    fn video(id: u64) -> (ServerMsg, Vec<Vec<u8>>) {
+    fn video(id: u64) -> (ServerMsg, Vec<Bytes>) {
         (
             ServerMsg::VideoFrame {
                 frame_id: id,
@@ -157,11 +158,11 @@ mod tests {
                 data_len: 64,
                 aux_len: 0,
             },
-            vec![vec![42; 64]],
+            vec![Bytes::from(vec![42; 64])],
         )
     }
 
-    fn config(width: u32) -> (ServerMsg, Vec<Vec<u8>>) {
+    fn config(width: u32) -> (ServerMsg, Vec<Bytes>) {
         (
             ServerMsg::StreamConfig {
                 codec: Codec::H264,
@@ -199,7 +200,7 @@ mod tests {
                     hot_y: 0,
                     argb_len: 4,
                 },
-                vec![vec![0; 4]],
+                vec![Bytes::from_static(&[0; 4])],
             );
             queue.push(
                 ServerMsg::CursorPos {
@@ -245,7 +246,7 @@ mod tests {
                     data_len: 1,
                     done: false,
                 },
-                vec![vec![0]],
+                vec![Bytes::from_static(&[0])],
             );
         }
         queue.push(ServerMsg::ClipboardAck { id: 9, received: 1 }, Vec::new());

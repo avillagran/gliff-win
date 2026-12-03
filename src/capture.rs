@@ -300,8 +300,8 @@ mod win {
         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
+        CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+        IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
         DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTPUT_DESC,
     };
     use windows::Win32::Graphics::Gdi::{
@@ -428,6 +428,16 @@ mod win {
                     }
                 }
                 Err(e) => tracing::warn!("ID3D11Multithread unavailable: {e}"),
+            }
+
+            // Lower WDDM GPU scheduling priority so foreground 3D apps and OBS
+            // always preempt gliff-win's capture copy and compute shader work.
+            if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+                // SAFETY: `dxgi_dev` is a valid interface of the live D3D11 device;
+                // negative priority values (-7..=-1) lower scheduling priority.
+                if let Err(e) = unsafe { dxgi_dev.SetGPUThreadPriority(-4) } {
+                    tracing::debug!("SetGPUThreadPriority(-4) ignored: {e}");
+                }
             }
 
             tracing::info!(adapter = %adapter_name, adapter_index, "created shared D3D11 device");
@@ -1815,6 +1825,17 @@ mod win {
                     tracing::info!("ReleaseFrame failed: {e}; recreating duplication");
                     drop(dupl);
                     if !self.reopen() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+
+                // When AcquireNextFrame(0) delivered only cursor metadata (no
+                // desktop image change), pause briefly before polling again so
+                // continuous mouse motion cannot spin DXGI in a tight 0 ms loop.
+                if !desktop_changed {
+                    let (stopped, _) = self.shared.sleep_idle(POLL_ACTIVE);
+                    if stopped {
                         return Ok(());
                     }
                 }

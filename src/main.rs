@@ -13,6 +13,7 @@ mod rate;
 mod service;
 mod session;
 mod ssh_server;
+mod stream_hub;
 mod writer;
 
 use std::path::PathBuf;
