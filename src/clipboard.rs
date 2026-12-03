@@ -966,7 +966,7 @@ mod win_impl {
     }
 
     fn handle_local_clipboard_update(hwnd: HWND, state: &mut WindowState) {
-        let mut mimes = Vec::new();
+        let mut mimes: Vec<String> = Vec::new();
         let mut files = Vec::new();
         // SAFETY: Checking available clipboard formats and reading CF_HDROP paths if present.
         unsafe {
