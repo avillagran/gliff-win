@@ -8,10 +8,13 @@
 //! - Files (`text/uri-list`) <-> `CF_HDROP` (using `gliff_transport`'s disk spool)
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, OnceCell};
@@ -33,6 +36,40 @@ const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 /// with Windows Clipboard History and keeps pasted text alive across disconnects).
 const EAGER_TEXT_MAX: usize = 1024 * 1024;
 const EAGER_TEXT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Window during which identical text rewritten by another clipboard tool
+/// (e.g. Windows Clipboard History or RustDesk) right after gliff-win wrote
+/// remote text is treated as an echo rather than a new local copy.
+#[cfg_attr(not(windows), allow(dead_code))]
+const REMOTE_TEXT_ECHO_WINDOW: Duration = Duration::from_secs(3);
+
+static RECENT_REMOTE_TEXT: OnceLock<Mutex<Option<(u64, Instant)>>> = OnceLock::new();
+
+fn hash_bytes(data: &[u8]) -> u64 {
+    let normalized = String::from_utf8_lossy(data).replace("\r\n", "\n");
+    let mut hasher = DefaultHasher::new();
+    normalized.as_bytes().hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remember_remote_text(bytes: &[u8], now: Instant) {
+    let lock = RECENT_REMOTE_TEXT.get_or_init(|| Mutex::new(None));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((hash_bytes(bytes), now));
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_recent_remote_text(bytes: &[u8], now: Instant) -> bool {
+    let Some(lock) = RECENT_REMOTE_TEXT.get() else {
+        return false;
+    };
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match *guard {
+        Some((h, at)) => {
+            h == hash_bytes(bytes) && now.saturating_duration_since(at) <= REMOTE_TEXT_ECHO_WINDOW
+        }
+        None => false,
+    }
+}
 
 fn pick_text_mime(mimes: &[String]) -> Option<String> {
     for preferred in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
@@ -181,6 +218,10 @@ impl Bridge {
     }
 
     fn on_local_changed(&self, mime_types: Vec<String>, file_paths: Vec<PathBuf>) {
+        let offered = forwardable_mimes(&mime_types);
+        if offered.is_empty() && file_paths.is_empty() {
+            return;
+        }
         let gen = self.selection_gen.get() + 1;
         self.selection_gen.set(gen);
         {
@@ -189,7 +230,6 @@ impl Bridge {
             local.mime_types = mime_types.clone();
             local.files = LocalFiles::default();
         }
-        let offered = forwardable_mimes(&mime_types);
         let transfers = self.transfers.clone();
         let local = self.local.clone();
         let selection_gen = self.selection_gen.clone();
@@ -448,7 +488,7 @@ mod win_impl {
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use anyhow::{Context, Result};
@@ -463,17 +503,40 @@ mod win_impl {
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-        TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
-        WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+        GetWindowLongPtrW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG, WM_APP,
+        WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
+        WNDCLASSW,
     };
 
     const WM_GLIFF_OFFER: u32 = WM_APP + 1;
     const WM_GLIFF_READ: u32 = WM_APP + 2;
     const WM_GLIFF_QUIT: u32 = WM_APP + 3;
+
+    /// Process-wide guards shared across all active Gliff sessions so a remote
+    /// offer written by Session 1 is never echoed back as a new local copy by
+    /// Session 2 or Session 3's clipboard listener window.
+    static LAST_OWN_SEQ: AtomicU32 = AtomicU32::new(0);
+    static IN_OWN_OFFER: AtomicUsize = AtomicUsize::new(0);
+
+    fn is_owned_by_current_process() -> bool {
+        // SAFETY: Querying clipboard owner window and its owning process ID.
+        unsafe {
+            let Ok(owner) = GetClipboardOwner() else {
+                return false;
+            };
+            if owner.0.is_null() {
+                return false;
+            }
+            let mut owner_pid = 0u32;
+            let _ = GetWindowThreadProcessId(owner, Some(&mut owner_pid));
+            owner_pid != 0 && owner_pid == GetCurrentProcessId()
+        }
+    }
 
     struct OfferCmd {
         mimes: Vec<String>,
@@ -488,8 +551,9 @@ mod win_impl {
     struct WindowState {
         tx: mpsc::UnboundedSender<LocalClipboardEvent>,
         png_fmt: u32,
-        /// Sequence number immediately after WE wrote the clipboard, used as loop guard.
-        own_seq: Arc<AtomicU32>,
+        /// Registered private format (`GliffOwnSource`) written with every
+        /// remote offer so all sessions recognize gliff-win's own clipboard data.
+        own_fmt: u32,
         /// True while `handle_offer` is updating the Windows clipboard.
         in_offer: bool,
         /// Which mime types we currently advertise for delayed rendering.
@@ -604,13 +668,14 @@ mod win_impl {
             let _ = RegisterClassW(&wc);
         }
 
-        // SAFETY: RegisterClipboardFormatW is safe with a NUL-terminated wide string.
+        // SAFETY: RegisterClipboardFormatW is safe with NUL-terminated wide strings.
         let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        let own_fmt = unsafe { RegisterClipboardFormatW(w!("GliffOwnSource")) };
 
         let state = Box::into_raw(Box::new(WindowState {
             tx,
             png_fmt,
-            own_seq: Arc::new(AtomicU32::new(0)),
+            own_fmt,
             in_offer: false,
             offered_text: false,
             offered_png: false,
@@ -679,21 +744,24 @@ mod win_impl {
 
         match msg {
             WM_CLIPBOARDUPDATE => {
-                if state.in_offer {
+                if state.in_offer || IN_OWN_OFFER.load(Ordering::Acquire) > 0 {
                     return LRESULT(0);
                 }
-                // Never echo our own clipboard ownership back to the Linux peer:
-                // EmptyClipboard() + SetClipboardData() bump the sequence number
-                // multiple times, so GetClipboardOwner() == hwnd is the exact guard
-                // that prevents infinite clipboard ping-pong loops.
-                // SAFETY: Querying current clipboard owner and sequence number.
-                let is_self_owned = unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == hwnd);
-                if is_self_owned {
+                // Never echo clipboard ownership from THIS process (including
+                // any other connected Gliff session's clipboard window) back to
+                // Linux peers, or multiple concurrent tabs will ping-pong.
+                if is_owned_by_current_process() {
+                    return LRESULT(0);
+                }
+                // SAFETY: Checking for our own marker format and sequence number.
+                let has_own_marker = state.own_fmt != 0
+                    && unsafe { IsClipboardFormatAvailable(state.own_fmt) }.is_ok();
+                if has_own_marker {
                     return LRESULT(0);
                 }
                 // SAFETY: Querying current clipboard sequence number.
                 let seq = unsafe { GetClipboardSequenceNumber() };
-                if seq != 0 && seq == state.own_seq.load(Ordering::Acquire) {
+                if seq != 0 && seq == LAST_OWN_SEQ.load(Ordering::Acquire) {
                     return LRESULT(0);
                 }
                 state.offered_text = false;
@@ -717,7 +785,7 @@ mod win_impl {
             WM_GLIFF_READ => {
                 // SAFETY: Reclaiming Box<ReadCmd> passed via PostMessageW.
                 let cmd = unsafe { Box::from_raw(lparam.0 as *mut ReadCmd) };
-                let res = read_clipboard_mime(hwnd, state.png_fmt, &cmd.mime);
+                let res = read_clipboard_mime(hwnd, state.png_fmt, state.own_fmt, &cmd.mime);
                 let _ = cmd.reply.send(res);
                 LRESULT(0)
             }
@@ -779,7 +847,9 @@ mod win_impl {
             return;
         }
         state.in_offer = true;
+        IN_OWN_OFFER.fetch_add(1, Ordering::AcqRel);
         if !open_clipboard_retry(hwnd) {
+            IN_OWN_OFFER.fetch_sub(1, Ordering::AcqRel);
             state.in_offer = false;
             return;
         }
@@ -791,6 +861,7 @@ mod win_impl {
         unsafe {
             let _ = EmptyClipboard();
             if let Some(bytes) = eager_text {
+                remember_remote_text(bytes, Instant::now());
                 let wide = utf8_to_win16(bytes);
                 let raw = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
                 put_hglobal(CF_UNICODETEXT.0 as u32, raw);
@@ -803,14 +874,14 @@ mod win_impl {
             if has_files {
                 let _ = SetClipboardData(CF_HDROP.0 as u32, None);
             }
-            state
-                .own_seq
-                .store(GetClipboardSequenceNumber(), Ordering::Release);
+            if state.own_fmt != 0 {
+                put_hglobal(state.own_fmt, &[1]);
+            }
+            LAST_OWN_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
             let _ = CloseClipboard();
-            state
-                .own_seq
-                .store(GetClipboardSequenceNumber(), Ordering::Release);
+            LAST_OWN_SEQ.store(GetClipboardSequenceNumber(), Ordering::Release);
         }
+        IN_OWN_OFFER.fetch_sub(1, Ordering::AcqRel);
         state.in_offer = false;
     }
 
@@ -930,6 +1001,24 @@ mod win_impl {
                 }
             }
         }
+        // If only text is present and another tool (such as RustDesk or Windows
+        // Clipboard History) just rewrote the exact same text gliff-win placed
+        // on the clipboard seconds ago, suppress the echo so it cannot ping-pong.
+        let text_only = files.is_empty()
+            && !mimes.iter().any(|m| m == "image/png")
+            && mimes.iter().any(|m| m.starts_with("text/plain"));
+        if text_only {
+            if let Ok(Some(bytes)) = read_clipboard_mime(
+                hwnd,
+                state.png_fmt,
+                state.own_fmt,
+                "text/plain;charset=utf-8",
+            ) {
+                if is_recent_remote_text(&bytes, Instant::now()) {
+                    return;
+                }
+            }
+        }
         if !mimes.is_empty() {
             let _ = state.tx.send(LocalClipboardEvent::Changed {
                 mime_types: mimes,
@@ -938,7 +1027,19 @@ mod win_impl {
         }
     }
 
-    fn read_clipboard_mime(hwnd: HWND, png_fmt: u32, mime: &str) -> Result<Option<Vec<u8>>> {
+    fn read_clipboard_mime(
+        hwnd: HWND,
+        png_fmt: u32,
+        own_fmt: u32,
+        mime: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        if is_owned_by_current_process() {
+            return Ok(None);
+        }
+        // SAFETY: Checking for our own marker format before reading clipboard data.
+        if own_fmt != 0 && unsafe { IsClipboardFormatAvailable(own_fmt) }.is_ok() {
+            return Ok(None);
+        }
         let fmt = if mime == "text/plain;charset=utf-8" || mime == "text/plain" {
             CF_UNICODETEXT.0 as u32
         } else if mime == "image/png" && png_fmt != 0 {
@@ -1016,5 +1117,23 @@ mod tests {
         assert_eq!(*w.last().unwrap(), 0);
         let back = win16_to_utf8(&w);
         assert_eq!(back, b"hello\nworld\nline 3 \xc3\xb1");
+    }
+
+    #[test]
+    fn recent_remote_text_suppresses_immediate_echo_and_expires() {
+        let t0 = Instant::now();
+        remember_remote_text(b"copied on linux", t0);
+        assert!(is_recent_remote_text(
+            b"copied on linux",
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(!is_recent_remote_text(
+            b"different text",
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(!is_recent_remote_text(
+            b"copied on linux",
+            t0 + REMOTE_TEXT_ECHO_WINDOW + Duration::from_millis(1)
+        ));
     }
 }
