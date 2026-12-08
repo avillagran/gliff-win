@@ -20,7 +20,7 @@ gliff-transport = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
 gliff-sw = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
 # Shared computer-use agent (cua-driver) integration.
 # Switch to git = "https://github.com/omacom/gliff" once the upstream CUA PR merges (or avillagran/gliff feat/cua-mcp)
-gliff-cua = { path = "../gliff/crates/gliff-cua" }
+gliff-cua = { git = "https://github.com/avillagran/gliff", branch = "feat/cua-mcp" }
 
 anyhow = "1"
 tracing = "0.1"

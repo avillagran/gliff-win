@@ -988,6 +988,7 @@ dependencies = [
 [[package]]
 name = "gliff-cua"
 version = "0.5.0"
+source = "git+https://github.com/avillagran/gliff?branch=feat%2Fcua-mcp#fd8f2f2cdc0737417bfe7ae59dbc66e66de9ecab"
 dependencies = [
  "anyhow",
  "flate2",
