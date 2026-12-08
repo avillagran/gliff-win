@@ -14,6 +14,7 @@ Text stays sharp. Just like Gliff on Linux, `gliff-win` sends full-resolution co
 - **Full control over Task Manager, UAC, and Lock Screen:** `--install` registers `gliff-win` as an elevated Windows `SYSTEM` service (`GliffWin`) that starts at boot and follows transitions across the Secure Desktop.
 - **Multi-monitor, combined desktop, and simultaneous clients:** Open individual displays (`winpc`, `2@winpc`, `3@winpc`), composite every monitor into one continuous virtual desktop (`all@winpc`), or connect multiple Linux machines at the same time through a shared per-output DXGI capture hub.
 - **Native input, hardware cursor, and bidirectional clipboard:** Evdev → PS/2 Set 1 scancodes, absolute virtual-desktop pointer via `SendInput`, DXGI cursor shapes, and lazy clipboard sharing (UTF-8 text, PNG images, and files via `CF_HDROP`).
+- **Opt-in computer-use agent (CUA) control:** Let an AI agent on Linux or macOS drive the Windows desktop over the same SSH connection through the official [`cua-driver`](https://github.com/trycua/cua) MCP server. It stays off until the host owner enables it (see [CUA agent control](#cua-agent-control)).
 
 ## Resource usage vs. RustDesk
 
@@ -99,8 +100,46 @@ You can keep multiple tabs (`winpc`, `2@winpc`, `all@winpc`) or multiple Linux c
 
 ```bash
 ssh winpc displays   # List attached Windows monitors, resolutions, and DPI scales
-ssh winpc status     # Show version, PID, elevation status (SYSTEM), and monitors
+ssh winpc status     # Show version, PID, elevation status (SYSTEM), CUA state, and monitors
 ```
+
+## CUA agent control
+
+`gliff-win` can expose the Windows desktop to a computer-use agent through the official [`cua-driver`](https://github.com/trycua/cua) MCP server, using the shared `gliff-cua` integration from Gliff. It starts **enabled by default** in `standard` mode for already-authorized SSH keys (persisted in `C:\ProgramData\gliff-win\cua.json`), and you can disable it at any time with `--disable-cua`.
+
+Install `gliff-win` with the verified driver pre-installed in one step (one UAC prompt):
+
+```powershell
+irm https://github.com/avillagran/gliff-win/releases/latest/download/gliff-win.exe -OutFile "$env:TEMP\gliff-win.exe"; & "$env:TEMP\gliff-win.exe" --install --install-cua
+```
+
+Or with the install script, which waits for the elevated installer and reports failures:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/avillagran/gliff-win/main/scripts/install.ps1))) -InstallCua
+# Same thing for `irm | iex`: $env:GLIFF_WITH_CUA = 1
+# More options: -DisableCua, -CuaMode Unrestricted, -AddKey "ssh-ed25519 AAAA...", -NoPromptNewKeys, -Url <custom gliff-win.exe>
+```
+
+`--install-cua` downloads the official `cua-driver.exe`, verifies its SHA-256 against the release checksums, and installs it to `C:\ProgramData\gliff-win\bin\cua-driver.exe`. `--cua-permission-mode standard|unrestricted` picks the driver's approval profile (`standard` by default; `unrestricted` bypasses every driver approval, so only use it on a machine you are willing to hand over completely).
+
+Toggle it later from an Administrator terminal. The running service picks up the change on the next agent request, with no restart:
+
+```powershell
+& "C:\Program Files\gliff-win\gliff-win.exe" --allow-cua
+& "C:\Program Files\gliff-win\gliff-win.exe" --disable-cua   # also stops the driver and cuts every agent session
+& "C:\Program Files\gliff-win\gliff-win.exe" --install-cua   # install or update the driver
+```
+
+Connect an agent from Linux or macOS with the Gliff client, which speaks MCP on stdio:
+
+```bash
+gliff mcp winpc                          # MCP server command for your agent (e.g. Claude Code, Codex)
+ssh winpc gliff-server --cua-status      # JSON status: enabled, installed, mode, active sessions
+ssh winpc gliff-server --cua-stop        # kill switch from the client side
+```
+
+Why this works on Windows: the `GliffWin` service runs `gliff-win.exe` inside the interactive console session (Session 1+), so the driver it starts sees and controls the real desktop. A server started by Windows OpenSSH runs in Session 0, which has no access to the user's desktop, so computer use through it cannot see or click anything.
 
 ## If something does not work
 
@@ -117,6 +156,10 @@ ssh winpc status     # Show version, PID, elevation status (SYSTEM), and monitor
 | `--install` | Install or upgrade `gliff-win.exe` to `C:\Program Files\gliff-win\`, add Firewall rule, and start the `GliffWin` `SYSTEM` service (auto-elevates via UAC). |
 | `--uninstall` | Stop and remove the `GliffWin` service, Firewall rule, and installed binary. |
 | `--add-key "<pubkey>"` | Add an OpenSSH public key to `authorized_keys` (can be combined with `--install`). |
+| `--allow-cua` | Enable CUA agent control in `cua.json` under the data directory and exit (or apply as part of `--install`). |
+| `--disable-cua` | Disable CUA agent control, stop the driver and every agent session, and exit (or apply as part of `--install`). |
+| `--cua-permission-mode standard\|unrestricted` | Persist the CUA driver permission mode (`standard` by default). |
+| `--install-cua` | Download and SHA-256-verify the official `cua-driver.exe` into `<data dir>\bin\` (standalone or with `--install`). |
 | `--no-prompt-new-keys` | Disable the interactive Windows desktop confirmation prompt for unknown SSH keys. |
 | `--ssh 0.0.0.0:2222` | Embedded SSH server bind address (default `0.0.0.0:2222`). |
 | `--output <name>` | Mirror a display (`DISPLAY1`, `2`, `display2`, `m2`, `primary`, `auto`) or `all` for a combined multi-monitor canvas. |
@@ -125,7 +168,7 @@ ssh winpc status     # Show version, PID, elevation status (SYSTEM), and monitor
 | `--low-bandwidth` | Single-stream 4:2:0 instead of dual-stream 4:4:4. |
 | `--full-chroma` | Keep dual-stream 4:4:4 on the CPU fallback pipeline too. |
 | `--bitrate <bps>` | Override maximum target bitrate in bits per second. |
-| `--data-dir <path>` | Override directory for `ssh_host_ed25519_key` and `authorized_keys`. |
+| `--data-dir <path>` | Override directory for `ssh_host_ed25519_key`, `authorized_keys`, and the CUA files (`cua.json`, `bin\cua-driver.exe`). |
 | `--log-file <path>` | Write server logs to a file instead of `stderr`. |
 | `--stdio` | Serve one session over `stdin`/`stdout` (for external OpenSSH Server). |
 | `--listen 127.0.0.1:9000` | Unauthenticated raw TCP dev mode (`--allow-remote` required for non-loopback). |

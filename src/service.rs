@@ -70,7 +70,12 @@ fn replace_binary_atomically(
 }
 
 #[cfg(not(windows))]
-pub fn install(_ssh_addr: &str, _data_dir: Option<&Path>, _prompt_new_keys: bool) -> Result<()> {
+pub fn install(
+    _ssh_addr: &str,
+    _data_dir: Option<&Path>,
+    _prompt_new_keys: bool,
+    _cua: &crate::cua::CuaSettings,
+) -> Result<()> {
     anyhow::bail!("--install is only supported on Windows")
 }
 
@@ -137,6 +142,7 @@ mod win {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
+    use crate::cua::CuaSettings;
     use crate::platform::{data_dir as user_data_dir, is_elevated, system_data_dir};
 
     const SERVICE_NAME: &str = "GliffWin";
@@ -394,8 +400,15 @@ mod win {
 
     /// Install (or upgrade) `gliff-win.exe` into `C:\Program Files\gliff-win\`,
     /// configure Windows Firewall, migrate SSH keys to `C:\ProgramData\gliff-win\`,
-    /// and register + start the elevated `GliffWin` Windows Service (`AUTO_START`).
-    pub fn install(ssh_addr: &str, data_dir: Option<&Path>, prompt_new_keys: bool) -> Result<()> {
+    /// register + start the elevated `GliffWin` Windows Service (`AUTO_START`),
+    /// and apply any requested CUA settings (`cua.json`, `bin\cua-driver.exe`)
+    /// in the same data directory.
+    pub fn install(
+        ssh_addr: &str,
+        data_dir: Option<&Path>,
+        prompt_new_keys: bool,
+        cua: &CuaSettings,
+    ) -> Result<()> {
         if !is_elevated() {
             let mut args = format!("--install --ssh \"{ssh_addr}\"");
             if let Some(d) = data_dir {
@@ -403,6 +416,10 @@ mod win {
             }
             if !prompt_new_keys {
                 args.push_str(" --no-prompt-new-keys");
+            }
+            if cua.is_requested() {
+                args.push(' ');
+                args.push_str(&cua.to_args());
             }
             return relaunch_elevated(&args);
         }
@@ -417,7 +434,10 @@ mod win {
                 env!("CARGO_PKG_VERSION")
             ),
         );
-        let res = install_elevated(ssh_addr, &data_dir, prompt_new_keys);
+        // The server re-reads `cua.json` on every CUA request, so applying the
+        // CUA settings after the service starts takes effect immediately.
+        let res = install_elevated(ssh_addr, &data_dir, prompt_new_keys)
+            .and_then(|()| install_cua(&data_dir, cua));
         match &res {
             Ok(()) => append_install_log(
                 &data_dir,
@@ -429,6 +449,20 @@ mod win {
             Err(e) => append_install_log(&data_dir, &format!("--install failed: {e:#}")),
         }
         res
+    }
+
+    /// Apply `--allow-cua` / `--disable-cua` / `--cua-permission-mode` /
+    /// `--install-cua` to the service's data directory.
+    fn install_cua(data_dir: &Path, cua: &CuaSettings) -> Result<()> {
+        if !cua.is_requested() {
+            return Ok(());
+        }
+        append_install_log(
+            data_dir,
+            &format!("applying CUA settings: {}", cua.to_args()),
+        );
+        crate::cua::apply_blocking(data_dir, cua)
+            .context("the GliffWin service is installed, but applying the CUA settings failed")
     }
 
     fn install_elevated(ssh_addr: &str, data_dir: &Path, prompt_new_keys: bool) -> Result<()> {

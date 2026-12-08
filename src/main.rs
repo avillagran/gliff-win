@@ -5,6 +5,7 @@
 
 mod capture;
 mod clipboard;
+mod cua;
 mod gpu;
 mod input;
 mod keymap;
@@ -19,7 +20,7 @@ mod writer;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
@@ -27,7 +28,8 @@ use tokio::net::TcpListener;
 #[command(
     name = "gliff-win",
     version,
-    about = "Serve a Windows desktop over the Gliff remote desktop protocol"
+    about = "Serve a Windows desktop over the Gliff remote desktop protocol",
+    group(ArgGroup::new("cua").multiple(true))
 )]
 struct Cli {
     /// Run the embedded SSH server on this address (default when no other mode
@@ -69,24 +71,46 @@ struct Cli {
     install: bool,
 
     /// Stop and remove the `GliffWin` Windows Service (run as Administrator).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cua")]
     uninstall: bool,
+
+    /// Enable computer-use agent (CUA) control: persist `enabled = true` in
+    /// `cua.json` under the data directory (`%ProgramData%\gliff-win` by
+    /// default) and exit, or apply it as part of `--install`.
+    #[arg(long, group = "cua", conflicts_with = "disable_cua")]
+    allow_cua: bool,
+
+    /// Disable CUA control: persist `enabled = false`, stop any running
+    /// cua-driver daemon and its agent sessions, and exit (or apply it as part
+    /// of `--install`).
+    #[arg(long, group = "cua")]
+    disable_cua: bool,
+
+    /// CUA driver permission mode to persist: `standard` (default) or
+    /// `unrestricted` (no driver approvals at all).
+    #[arg(long, group = "cua", value_name = "standard|unrestricted")]
+    cua_permission_mode: Option<gliff_cua::PermissionMode>,
+
+    /// Download the official `cua-driver.exe`, verify its SHA-256, and install
+    /// it to `<data dir>\bin\cua-driver.exe`; exits unless combined with `--install`.
+    #[arg(long, group = "cua")]
+    install_cua: bool,
 
     /// Internal: run as the Windows Service Control Manager entry point.
     #[arg(long, hide = true)]
     service: bool,
 
     /// List available Windows displays and exit.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cua")]
     list_outputs: bool,
 
     /// Serve one session over stdin/stdout (for external OpenSSH Server).
-    #[arg(long, conflicts_with = "listen")]
+    #[arg(long, conflicts_with_all = ["listen", "cua"])]
     stdio: bool,
 
     /// Dev/LAN mode: listen on a raw TCP address (no auth; requires
     /// `--allow-remote` for non-loopback addresses).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cua")]
     listen: Option<String>,
 
     /// Allow an unauthenticated `--listen` socket on non-loopback addresses.
@@ -113,6 +137,24 @@ struct Cli {
     /// Keep dual-stream 4:4:4 colour on the CPU pipeline too.
     #[arg(long)]
     full_chroma: bool,
+}
+
+impl Cli {
+    /// The CUA flags given on the command line.
+    fn cua_settings(&self) -> cua::CuaSettings {
+        cua::CuaSettings {
+            allow: self.allow_cua,
+            disable: self.disable_cua,
+            mode: self.cua_permission_mode,
+            install_driver: self.install_cua,
+        }
+    }
+
+    /// Whether this run only edits the CUA settings and exits, like
+    /// `--add-key` without `--install`.
+    fn is_cua_only(&self) -> bool {
+        self.cua_settings().is_requested() && !self.install && !self.service
+    }
 }
 
 fn init_logging(log_file: Option<&std::path::Path>) {
@@ -154,13 +196,23 @@ fn main() -> Result<()> {
     if let Some(key) = &cli.add_key {
         let path = ssh_server::add_authorized_key(key, cli.data_dir.as_deref())?;
         eprintln!("Authorized key saved to {}", path.display());
-        if !cli.install {
+        if !cli.install && !cli.cua_settings().is_requested() {
             return Ok(());
         }
     }
 
+    let cua_settings = cli.cua_settings();
+    if cli.is_cua_only() {
+        return cua::apply_blocking(&cua::data_dir(cli.data_dir.as_deref()), &cua_settings);
+    }
+
     if cli.install {
-        return service::install(&cli.ssh, cli.data_dir.as_deref(), prompt_new_keys);
+        return service::install(
+            &cli.ssh,
+            cli.data_dir.as_deref(),
+            prompt_new_keys,
+            &cua_settings,
+        );
     }
     if cli.uninstall {
         return service::uninstall();
@@ -242,12 +294,16 @@ fn main() -> Result<()> {
     } else {
         cli.authorized_keys
     };
+    // One CUA manager per server process; it re-reads `cua.json` on every
+    // request, so `--allow-cua` / `--disable-cua` apply without a restart.
+    let cua = cua::manager(&cua::data_dir(cli.data_dir.as_deref()));
     let opts = ssh_server::SshOptions {
         listen_addr: cli.ssh,
         host_key_path,
         authorized_keys_paths,
         prompt_new_keys,
         base_session_cfg: cfg,
+        cua,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -292,6 +348,117 @@ fn enable_per_monitor_dpi() {
         // SAFETY: Process-wide DPI awareness configuration before creating any windows.
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use gliff_cua::PermissionMode;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("gliff-win").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn no_cua_flags_runs_the_server() {
+        let cli = parse(&[]).unwrap();
+        assert!(!cli.cua_settings().is_requested());
+        assert!(!cli.is_cua_only());
+        let cli = parse(&["--install", "--add-key", "ssh-ed25519 AAAA"]).unwrap();
+        assert!(!cli.cua_settings().is_requested());
+    }
+
+    #[test]
+    fn standalone_cua_flags_only_edit_the_config() {
+        let cli = parse(&["--allow-cua"]).unwrap();
+        assert!(cli.is_cua_only());
+        assert_eq!(
+            cli.cua_settings(),
+            cua::CuaSettings {
+                allow: true,
+                ..Default::default()
+            }
+        );
+
+        let cli = parse(&["--disable-cua", "--data-dir", "D:/gliff"]).unwrap();
+        assert!(cli.is_cua_only());
+        assert!(cli.cua_settings().disable);
+        assert_eq!(
+            cli.data_dir.as_deref(),
+            Some(std::path::Path::new("D:/gliff"))
+        );
+
+        let cli = parse(&["--install-cua"]).unwrap();
+        assert!(cli.is_cua_only());
+        assert!(cli.cua_settings().install_driver);
+
+        let cli = parse(&["--cua-permission-mode", "unrestricted"]).unwrap();
+        assert!(cli.is_cua_only());
+        assert_eq!(cli.cua_settings().mode, Some(PermissionMode::Unrestricted));
+
+        // `--add-key` alongside a CUA flag applies both, then exits.
+        let cli = parse(&["--add-key", "ssh-ed25519 AAAA", "--allow-cua"]).unwrap();
+        assert!(cli.is_cua_only());
+    }
+
+    #[test]
+    fn cua_flags_combine_with_install() {
+        let cli = parse(&[
+            "--install",
+            "--install-cua",
+            "--allow-cua",
+            "--cua-permission-mode",
+            "Unrestricted",
+            "--no-prompt-new-keys",
+        ])
+        .unwrap();
+        assert!(cli.install);
+        assert!(!cli.is_cua_only());
+        let settings = cli.cua_settings();
+        assert_eq!(
+            settings,
+            cua::CuaSettings {
+                allow: true,
+                disable: false,
+                mode: Some(PermissionMode::Unrestricted),
+                install_driver: true,
+            }
+        );
+        // The elevated relaunch re-parses to the same settings.
+        let relaunch: Vec<String> = settings
+            .to_args()
+            .split_whitespace()
+            .map(str::to_owned)
+            .chain(["--install".to_owned()])
+            .collect();
+        let refs: Vec<&str> = relaunch.iter().map(String::as_str).collect();
+        assert_eq!(parse(&refs).unwrap().cua_settings(), settings);
+
+        let cli = parse(&["--install", "--disable-cua"]).unwrap();
+        assert!(!cli.is_cua_only());
+        assert!(cli.cua_settings().disable);
+    }
+
+    #[test]
+    fn conflicting_cua_flags_are_rejected() {
+        for args in [
+            &["--allow-cua", "--disable-cua"][..],
+            &["--cua-permission-mode", "bounded"],
+            &["--cua-permission-mode"],
+            &["--uninstall", "--disable-cua"],
+            &["--stdio", "--allow-cua"],
+            &["--listen", "127.0.0.1:7000", "--install-cua"],
+            &["--list-outputs", "--cua-permission-mode", "standard"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
         }
     }
 }

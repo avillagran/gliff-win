@@ -3,8 +3,9 @@
 //! Session 0 isolation issues.
 //!
 //! Authentication is strictly SSH public-key (`authorized_keys`). Only `exec`
-//! channels running `gliff-server` are accepted; interactive shells and port
-//! forwarding are refused.
+//! channels running `gliff-server`, the CUA commands (`--cua-status`,
+//! `--cua-install`, `--cua-stop`, `--cua-mcp`), and the `status`/`displays`
+//! utilities are accepted; interactive shells and port forwarding are refused.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use gliff_cua::{CuaCommand, CuaManager};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Config as SshConfig, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, SshId};
@@ -28,13 +30,15 @@ const KEY_PROMPT_TIMEOUT_SECS: u32 = 45;
 const KEY_DENY_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Options for running the embedded SSH server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SshOptions {
     pub listen_addr: String,
     pub host_key_path: PathBuf,
     pub authorized_keys_paths: Vec<PathBuf>,
     pub prompt_new_keys: bool,
     pub base_session_cfg: session::Config,
+    /// Shared computer-use agent state for the `--cua-*` exec commands.
+    pub cua: CuaManager,
 }
 
 impl SshOptions {
@@ -215,10 +219,22 @@ pub async fn run(opts: SshOptions) -> Result<()> {
         opts.prompt_new_keys,
         authorized_keys_paths.clone(),
     ));
+    match opts.cua.config() {
+        Ok(cfg) => tracing::info!(
+            enabled = cfg.enabled,
+            mode = %cfg.permission_mode,
+            config = %opts.cua.paths().config_file.display(),
+            "CUA agent control"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "unreadable CUA config (CUA stays off)")
+        }
+    }
     let mut srv = GliffSshServer {
         authorized_keys_paths,
         approval,
         base_session_cfg: Arc::new(opts.base_session_cfg),
+        cua: opts.cua,
     };
     srv.run_on_socket(config, &listener).await?;
     Ok(())
@@ -421,6 +437,7 @@ struct GliffSshServer {
     authorized_keys_paths: Arc<Vec<PathBuf>>,
     approval: Arc<KeyApprovalGate>,
     base_session_cfg: Arc<session::Config>,
+    cua: CuaManager,
 }
 
 impl Server for GliffSshServer {
@@ -438,6 +455,7 @@ impl Server for GliffSshServer {
             approval: self.approval.clone(),
             prompted_this_conn: false,
             base_session_cfg: self.base_session_cfg.clone(),
+            cua: self.cua.clone(),
             channels: HashMap::new(),
         }
     }
@@ -455,6 +473,7 @@ struct ClientHandler {
     approval: Arc<KeyApprovalGate>,
     prompted_this_conn: bool,
     base_session_cfg: Arc<session::Config>,
+    cua: CuaManager,
     channels: HashMap<ChannelId, Channel<Msg>>,
 }
 
@@ -463,6 +482,39 @@ impl ClientHandler {
         self.authorized_keys
             .iter()
             .any(|k| k.key_data() == key.key_data())
+    }
+
+    /// Serve one `--cua-*` exec request on its own task: JSON commands answer
+    /// with one line, `--cua-mcp` bridges the channel to the private
+    /// cua-driver daemon until either side closes or the host stops CUA.
+    async fn spawn_cua_exec(
+        &mut self,
+        channel_id: ChannelId,
+        channel: Channel<Msg>,
+        session: &mut Session,
+        cmd: CuaCommand,
+    ) -> Result<()> {
+        tracing::info!(peer = ?self.peer_addr, user = ?self.auth_user, ?cmd, "CUA exec request");
+        session.channel_success(channel_id)?;
+        let handle = session.handle();
+        let (rd, wr) = tokio::io::split(channel.into_stream());
+        let cua = self.cua.clone();
+        tokio::spawn(async move {
+            let exit_code = match cua.handle_exec_command(cmd, rd, wr).await {
+                Ok(code) => code,
+                Err(err) => {
+                    tracing::warn!(error = %format!("{err:#}"), "CUA exec request failed");
+                    let _ = handle
+                        .extended_data(channel_id, 1, format!("{err:#}\n"))
+                        .await;
+                    gliff_cua::exit_code_for(&err)
+                }
+            };
+            let _ = handle.exit_status_request(channel_id, exit_code).await;
+            let _ = handle.eof(channel_id).await;
+            let _ = handle.close(channel_id).await;
+        });
+        Ok(())
     }
 }
 
@@ -568,10 +620,19 @@ impl Handler for ClientHandler {
             return Ok(());
         };
 
-        // Convenience utilities:
-        // - `ssh winpc status` prints PID, elevation (for Task Manager/UAC), and displays
-        // - `ssh winpc displays` prints attached Windows displays
         let trimmed = cmdline.trim();
+
+        // Computer-use agent commands (`gliff mcp winpc` and friends) never
+        // touch the video pipeline.
+        if let Some(cua_cmd) = gliff_cua::parse_exec_command(trimmed) {
+            return self
+                .spawn_cua_exec(channel_id, channel, session, cua_cmd)
+                .await;
+        }
+
+        // Convenience utilities:
+        // - `ssh winpc status` prints PID, elevation (for Task Manager/UAC), CUA, and displays
+        // - `ssh winpc displays` prints attached Windows displays
         if matches!(
             trimmed,
             "displays" | "monitors" | "--list-outputs" | "status"
@@ -581,6 +642,7 @@ impl Handler for ClientHandler {
             drop(channel);
             let mut text = String::new();
             if trimmed == "status" {
+                let cua_status = self.cua.status().await;
                 let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".into());
                 let hub = crate::stream_hub::stats();
                 text.push_str(&format!(
@@ -594,6 +656,8 @@ impl Handler for ClientHandler {
                     hub.hw_encoders,
                     hub.max_hw_encoders,
                 ));
+                text.push_str(&crate::cua::status_summary(&cua_status));
+                text.push('\n');
             }
             let (out, code) = match list_monitors() {
                 Ok(monitors) => {
