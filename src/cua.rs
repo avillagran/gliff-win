@@ -89,14 +89,12 @@ pub async fn apply(manager: &CuaManager, settings: &CuaSettings) -> Result<Vec<S
     let mut report = Vec::new();
     let config_file = manager.paths().config_file.display().to_string();
     if let Some(mode) = settings.mode {
+        // `set_permission_mode` stops any running daemon when the mode changes
+        // so the next session starts one in the new mode.
         manager
             .set_permission_mode(mode)
             .await
             .context("saving the CUA permission mode")?;
-        // Stop the daemons this process can reach that may still run in the
-        // old mode; a server also restarts its own daemon in the new mode on
-        // the next session.
-        manager.stop().await;
         report.push(format!("CUA permission mode set to {mode} ({config_file})"));
     }
     if settings.allow {

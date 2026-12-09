@@ -100,6 +100,29 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
+/// Validate an `--add-key` value before forwarding it across UAC elevation.
+/// Rejects empty values, embedded quotes, and control characters so the
+/// forwarded Windows command line stays unambiguous.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_forwarded_key(key: &str) -> Result<()> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--add-key must not be empty");
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '"' | '\r' | '\n' | '\0'))
+    {
+        anyhow::bail!(
+            "--add-key must be a single-line OpenSSH public key without quotes or newlines"
+        );
+    }
+    let _: russh::keys::PublicKey = trimmed
+        .parse()
+        .context("invalid OpenSSH public key (expected e.g. 'ssh-ed25519 AAAA...')")?;
+    Ok(())
+}
+
 /// Where the service's data directory may live and what it may hold. Pure
 /// path and name rules, so they are tested on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -154,16 +177,117 @@ mod data_dir_policy {
         (lower.starts_with("cua-") || is_temp_name(&lower)).then_some(EntryKind::File)
     }
 
+    /// Return whether `sid` is a domain-level administrator group SID:
+    /// `Domain Admins` (`S-1-5-21-<d1>-<d2>-<d3>-512`) or `Enterprise Admins`
+    /// (`S-1-5-21-<d1>-<d2>-<d3>-519`).
+    fn is_domain_admin_sid(sid: &str) -> bool {
+        const PREFIX: &str = "S-1-5-21-";
+        if sid.len() <= PREFIX.len() || !sid[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+            return false;
+        }
+        let mut parts = sid[PREFIX.len()..].split('-');
+        let (Some(d1), Some(d2), Some(d3), Some(rid), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return false;
+        };
+        let valid_u32 = |s: &str| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+        };
+        valid_u32(d1) && valid_u32(d2) && valid_u32(d3) && matches!(rid, "512" | "519")
+    }
+
     /// The owners trusted for the data directory and what is in it: `SYSTEM`,
-    /// the built-in Administrators, and `TrustedInstaller`. A standard user can
-    /// never make any of them the owner of an object they create.
+    /// the built-in Administrators, `TrustedInstaller`, `Domain Admins`, and
+    /// `Enterprise Admins`. A standard user can never make any of them the
+    /// owner of an object they create.
     pub(super) fn is_trusted_owner_sid(sid: &str) -> bool {
         const TRUSTED: [&str; 3] = [
             "S-1-5-18",
             "S-1-5-32-544",
             "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
         ];
-        TRUSTED.iter().any(|t| t.eq_ignore_ascii_case(sid))
+        TRUSTED.iter().any(|t| t.eq_ignore_ascii_case(sid)) || is_domain_admin_sid(sid)
+    }
+
+    fn is_trusted_dacl_trustee(trustee: &str) -> bool {
+        matches!(
+            trustee.to_ascii_uppercase().as_str(),
+            "SY" | "BA" | "DA" | "EA"
+        ) || is_trusted_owner_sid(trustee)
+    }
+
+    /// Return `true` only when a DACL SDDL string (`D:...`) has protection
+    /// enabled (`P`, blocking inherited parent ACEs) and every allow ACE grants
+    /// access exclusively to trusted administrative principals (`SYSTEM`,
+    /// `Administrators`, `Domain Admins`, `Enterprise Admins`, or
+    /// `TrustedInstaller`). Any unrecognized ACE type, conditional ACE, or
+    /// malformed input returns `false` (conservative fallback).
+    pub(super) fn is_dacl_sddl_restricted_to_trusted(sddl: &str) -> bool {
+        let Some(rest) = sddl.strip_prefix("D:") else {
+            return false;
+        };
+        let Some(first_ace) = rest.find('(') else {
+            return false;
+        };
+        let flags = &rest[..first_ace];
+        if !flags.contains('P')
+            || !flags
+                .bytes()
+                .all(|b| matches!(b, b'P' | b'A' | b'I' | b'R'))
+        {
+            return false;
+        }
+        let mut cursor = &rest[first_ace..];
+        let mut allow_count = 0usize;
+        while !cursor.is_empty() {
+            let Some(after_open) = cursor.strip_prefix('(') else {
+                return false;
+            };
+            let Some(close_idx) = after_open.find(')') else {
+                return false;
+            };
+            let ace = &after_open[..close_idx];
+            cursor = &after_open[close_idx + 1..];
+
+            let mut fields = ace.split(';');
+            let (
+                Some(ace_type),
+                Some(_ace_flags),
+                Some(_rights),
+                Some(_obj_guid),
+                Some(_inh_guid),
+                Some(trustee),
+                None,
+            ) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            )
+            else {
+                return false;
+            };
+
+            match ace_type {
+                "A" => {
+                    if !is_trusted_dacl_trustee(trustee) {
+                        return false;
+                    }
+                    allow_count += 1;
+                }
+                "D" => {}
+                _ => return false,
+            }
+        }
+        allow_count > 0
     }
 
     /// A path reduced for comparison the way Windows resolves it: `/` read as
@@ -412,6 +536,7 @@ pub fn install(
     _data_dir: Option<&Path>,
     _prompt_new_keys: bool,
     _cua: &crate::cua::CuaSettings,
+    _add_key: Option<&str>,
 ) -> Result<()> {
     anyhow::bail!("--install is only supported on Windows")
 }
@@ -448,8 +573,9 @@ mod win {
         WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, SetKernelObjectSecurity, SetTokenInformation,
@@ -495,10 +621,10 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     use super::data_dir_policy::{
-        bin_entry_kind, data_dir_entry_kind, is_trusted_owner_sid, validate_hardenable_data_dir,
-        EntryKind,
+        bin_entry_kind, data_dir_entry_kind, is_dacl_sddl_restricted_to_trusted,
+        is_trusted_owner_sid, validate_hardenable_data_dir, EntryKind,
     };
-    use super::quote_win_arg;
+    use super::{quote_win_arg, validate_forwarded_key};
     use crate::cua::CuaSettings;
     use crate::platform::{data_dir as user_data_dir, is_elevated, system_data_dir};
 
@@ -721,10 +847,10 @@ mod win {
             };
             Some(format!(
                 "the existing data directory {} was not safe to use ({reason}); moved it to {} \
-                 and created a new, empty one. Nothing from the old folder is used: add the SSH \
-                 keys again with --add-key from an Administrator terminal, and run --install-cua \
-                 again for computer use. A new SSH host key is generated, so clients will report \
-                 a changed host key.",
+                 and created a new, empty one. Nothing from the old folder is used: re-add any \
+                 missing SSH keys with --add-key from an Administrator terminal and run \
+                 --install-cua again for computer use. If a new SSH host key is generated, \
+                 clients will report a changed host key.",
                 dir.display(),
                 moved_to.display()
             ))
@@ -777,6 +903,58 @@ mod win {
         sid.with_context(|| format!("the owner SID of {} is not valid UTF-16", path.display()))
     }
 
+    /// The DACL of the object behind `file`, serialized as an SDDL string (`D:...`).
+    fn dacl_sddl(file: &std::fs::File, path: &Path) -> Result<String> {
+        let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `file` is an open handle with READ_CONTROL and `raw_sd` is a live out slot;
+        // `_sd` frees the returned security descriptor after its last use.
+        let err = unsafe {
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                Some(std::ptr::from_mut(&mut raw_sd)),
+            )
+        };
+        let _sd = LocalSecurityDescriptor(raw_sd);
+        err.ok()
+            .with_context(|| format!("GetSecurityInfo(DACL, {}) failed", path.display()))?;
+        let mut text = PWSTR::null();
+        // SAFETY: `raw_sd` is a valid security descriptor owned by `_sd`; `text` is a live
+        // out slot whose LocalAlloc'd string is freed below.
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                raw_sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+        }
+        .with_context(|| {
+            format!(
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW({}) failed",
+                path.display()
+            )
+        })?;
+        // SAFETY: On success `text` is a NUL-terminated UTF-16 string.
+        let sddl = unsafe { text.to_string() };
+        // SAFETY: `text` was allocated with LocalAlloc and is freed exactly once.
+        let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+        sddl.with_context(|| format!("the DACL SDDL of {} is not valid UTF-16", path.display()))
+    }
+
+    /// Return `true` only when `file`'s existing DACL is already protected
+    /// (`SE_DACL_PROTECTED`) and grants access solely to trusted administrative
+    /// principals. Any read or parse failure returns `false`.
+    fn is_protected_dacl(file: &std::fs::File, path: &Path) -> bool {
+        dacl_sddl(file, path).is_ok_and(|sddl| is_dacl_sddl_restricted_to_trusted(&sddl))
+    }
+
     /// Replace the owner and DACL of the object behind `file` with those of
     /// `sd`. `SetKernelObjectSecurity` changes only this object, so nothing
     /// walks (or follows a link among) the entries below it.
@@ -805,9 +983,10 @@ mod win {
 
     /// Open `path` through a no-follow handle and check that it is a
     /// directory (`want_dir`) or a regular file with a single hard link, not
-    /// a symbolic link, junction, or other reparse point, and owned by
-    /// `SYSTEM`, Administrators, or `TrustedInstaller`.
-    fn open_trusted(path: &Path, want_dir: bool) -> Result<Opened> {
+    /// a symbolic link, junction, or other reparse point, and — when
+    /// `require_trusted_owner` is set — owned by `SYSTEM`, Administrators,
+    /// `Domain Admins`, `Enterprise Admins`, or `TrustedInstaller`.
+    fn open_trusted(path: &Path, want_dir: bool, require_trusted_owner: bool) -> Result<Opened> {
         let file = match open_no_follow(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Opened::Gone),
@@ -851,12 +1030,15 @@ mod win {
                 info.nNumberOfLinks
             )));
         }
-        let owner = owner_sid(&file, path)?;
-        if !is_trusted_owner_sid(&owner) {
-            return Ok(Opened::Untrusted(format!(
-                "{} is owned by {owner}, not SYSTEM, Administrators, or TrustedInstaller",
-                path.display()
-            )));
+        if require_trusted_owner {
+            let owner = owner_sid(&file, path)?;
+            if !is_trusted_owner_sid(&owner) {
+                return Ok(Opened::Untrusted(format!(
+                    "{} is owned by {owner}, not SYSTEM, Administrators, Domain/Enterprise Admins, \
+                     or TrustedInstaller",
+                    path.display()
+                )));
+            }
         }
         Ok(Opened::Trusted(file))
     }
@@ -892,10 +1074,17 @@ mod win {
 
     /// Check every entry of `dir` against the allowlist and [`open_trusted`],
     /// and give each the inherited owner and DACL, depth first into `bin\`.
+    /// When `parent_was_protected` is `true`, the enclosing directory already
+    /// had a protected administrative-only DACL so no standard user could have
+    /// created or moved entries inside it; single-link non-reparse allowlisted
+    /// children therefore have their owner and DACL normalized instead of
+    /// triggering quarantine (avoiding lockout after an Administrator edits a
+    /// config file via same-volume `MoveFile` or `takeown`).
     /// Returns why the directory is untrusted, if it is.
     fn secure_entries(
         dir: &Path,
         in_bin: bool,
+        parent_was_protected: bool,
         sds: &DataDirDescriptors,
     ) -> Result<Option<String>> {
         let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
@@ -920,16 +1109,20 @@ mod win {
                     )))
                 }
             };
-            let file = match open_trusted(&path, want_dir)? {
+            let file = match open_trusted(&path, want_dir, !parent_was_protected)? {
                 Opened::Trusted(f) => f,
                 // A temp file of an atomic write that finished meanwhile.
                 Opened::Gone => continue,
                 Opened::Untrusted(why) => return Ok(Some(why)),
             };
+            // Only relax child owner checks inside `bin\` if `bin\` itself also
+            // already had a protected administrative-only DACL before we reset it.
+            let subdir_was_protected =
+                want_dir && parent_was_protected && is_protected_dacl(&file, &path);
             set_security(&file, if want_dir { &sds.subdir } else { &sds.file }, &path)?;
             drop(file);
             if want_dir {
-                if let Some(why) = secure_entries(&path, true, sds)? {
+                if let Some(why) = secure_entries(&path, true, subdir_was_protected, sds)? {
                     return Ok(Some(why));
                 }
             }
@@ -940,16 +1133,17 @@ mod win {
     /// Protect an existing, trusted data directory and the allowlisted
     /// entries in it. Returns why it is untrusted instead, if it is.
     fn secure_existing_data_dir(dir: &Path, sds: &DataDirDescriptors) -> Result<Option<String>> {
-        let root = match open_trusted(dir, true)? {
+        let root = match open_trusted(dir, true, true)? {
             Opened::Trusted(f) => f,
             Opened::Gone => bail!("{} disappeared while it was being secured", dir.display()),
             Opened::Untrusted(why) => return Ok(Some(why)),
         };
+        let root_was_protected = is_protected_dacl(&root, dir);
         // Lock the directory first, so no standard user can add an entry while
         // the ones already in it are checked.
         set_security(&root, &sds.root, dir)?;
         drop(root);
-        secure_entries(dir, false, sds)
+        secure_entries(dir, false, root_was_protected, sds)
     }
 
     /// Move the untrusted `dir` aside (`<name>.untrusted-<pid>-<unix secs>`
@@ -1101,6 +1295,7 @@ mod win {
     /// so remote access is never left down.
     struct ServiceRollbackGuard {
         armed: bool,
+        can_log: bool,
         target_exe: PathBuf,
         backup_exe: PathBuf,
         data_dir: PathBuf,
@@ -1137,10 +1332,14 @@ mod win {
                         Err(_) => false,
                     })
             };
-            append_install_log(
-                &self.data_dir,
-                &format!("upgrade failed; rolled back and restarted previous service: {restarted}"),
-            );
+            if self.can_log {
+                append_install_log(
+                    &self.data_dir,
+                    &format!(
+                        "upgrade failed; rolled back and restarted previous service: {restarted}"
+                    ),
+                );
+            }
         }
     }
 
@@ -1154,7 +1353,11 @@ mod win {
         data_dir: Option<&Path>,
         prompt_new_keys: bool,
         cua: &CuaSettings,
+        add_key: Option<&str>,
     ) -> Result<()> {
+        if let Some(key) = add_key {
+            validate_forwarded_key(key)?;
+        }
         if !is_elevated() {
             // Refuse an unsafe --data-dir before the UAC prompt; the elevated
             // process checks again against its own profile.
@@ -1169,6 +1372,10 @@ mod win {
             if !prompt_new_keys {
                 args.push_str(" --no-prompt-new-keys");
             }
+            if let Some(key) = add_key {
+                args.push_str(" --add-key ");
+                args.push_str(&quote_win_arg(key.trim()));
+            }
             if cua.is_requested() {
                 args.push(' ');
                 args.push_str(&cua.to_args());
@@ -1179,39 +1386,32 @@ mod win {
         let data_dir = data_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(system_data_dir);
-        // Lock the data directory down before anything (even the install log)
-        // is written into it: the service runs as SYSTEM and trusts the SSH
-        // keys, `cua.json`, and `bin\cua-driver.exe` it finds there.
-        let hardened = harden_data_dir_acl(&data_dir).with_context(|| {
-            format!(
-                "securing {} (Administrators and SYSTEM only)",
-                data_dir.display()
-            )
-        })?;
-        if let Some(warning) = hardened.warning(&data_dir) {
-            eprintln!("warning: {warning}");
-            append_install_log(&data_dir, &format!("warning: {warning}"));
-        }
-        append_install_log(
-            &data_dir,
-            &format!(
-                "starting --install v{} (ssh={ssh_addr}, prompt_new_keys={prompt_new_keys})",
-                env!("CARGO_PKG_VERSION")
-            ),
-        );
+        // Validate the data directory read-only before stopping any running
+        // service, so an unsafe `--data-dir` fails fast without downtime.
+        validate_hardenable_data_dir(&data_dir)?;
+
+        let mut data_dir_hardened = false;
         // The server re-reads `cua.json` on every CUA request, so applying the
         // CUA settings after the service starts takes effect immediately.
-        let res = install_elevated(ssh_addr, &data_dir, prompt_new_keys)
-            .and_then(|()| install_cua(&data_dir, cua));
-        match &res {
-            Ok(()) => append_install_log(
-                &data_dir,
-                &format!(
-                    "completed --install v{} successfully",
-                    env!("CARGO_PKG_VERSION")
+        let res = install_elevated(
+            ssh_addr,
+            &data_dir,
+            prompt_new_keys,
+            add_key,
+            &mut data_dir_hardened,
+        )
+        .and_then(|()| install_cua(&data_dir, cua));
+        if data_dir_hardened {
+            match &res {
+                Ok(()) => append_install_log(
+                    &data_dir,
+                    &format!(
+                        "completed --install v{} successfully",
+                        env!("CARGO_PKG_VERSION")
+                    ),
                 ),
-            ),
-            Err(e) => append_install_log(&data_dir, &format!("--install failed: {e:#}")),
+                Err(e) => append_install_log(&data_dir, &format!("--install failed: {e:#}")),
+            }
         }
         res
     }
@@ -1230,12 +1430,17 @@ mod win {
             .context("the GliffWin service is installed, but applying the CUA settings failed")
     }
 
-    fn install_elevated(ssh_addr: &str, data_dir: &Path, prompt_new_keys: bool) -> Result<()> {
+    fn install_elevated(
+        ssh_addr: &str,
+        data_dir: &Path,
+        prompt_new_keys: bool,
+        add_key: Option<&str>,
+        data_dir_hardened: &mut bool,
+    ) -> Result<()> {
         let current_exe = std::env::current_exe().context("resolve current executable path")?;
         let target_exe = program_files_exe();
         let staged_exe = target_exe.with_extension("exe.new");
         let backup_exe = target_exe.with_extension("exe.old");
-        migrate_keys_to_system_dir(data_dir)?;
 
         // 1. Stage the new binary to `gliff-win.exe.new` BEFORE stopping the
         //    existing service so any I/O failure leaves the live service untouched.
@@ -1283,6 +1488,7 @@ mod win {
                 .map(OwnedScHandle);
         let mut rollback = ServiceRollbackGuard {
             armed: false,
+            can_log: false,
             target_exe: target_exe.clone(),
             backup_exe: backup_exe.clone(),
             data_dir: data_dir.to_path_buf(),
@@ -1297,11 +1503,41 @@ mod win {
             eprintln!("Stopped {killed} existing gliff-win.exe process(es).");
         }
         if stopped_existing || killed > 0 {
-            // Brief settle time so Windows releases executable image mappings.
+            // Brief settle time so Windows releases executable image mappings
+            // and open file handles inside `data_dir` before hardening/quarantine.
             std::thread::sleep(Duration::from_millis(250));
         }
 
-        // 3. Atomically swap `gliff-win.exe.new` -> `gliff-win.exe` (rename-swap
+        // 3. Lock the data directory down now that no running gliff-win
+        //    process holds open handles in it, and before anything (even the
+        //    install log or SSH keys) is written into it.
+        let hardened = harden_data_dir_acl(data_dir).with_context(|| {
+            format!(
+                "securing {} (Administrators and SYSTEM only)",
+                data_dir.display()
+            )
+        })?;
+        *data_dir_hardened = true;
+        rollback.can_log = true;
+        if let Some(warning) = hardened.warning(data_dir) {
+            eprintln!("warning: {warning}");
+            append_install_log(data_dir, &format!("warning: {warning}"));
+        }
+        append_install_log(
+            data_dir,
+            &format!(
+                "starting --install v{} (ssh={ssh_addr}, prompt_new_keys={prompt_new_keys})",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+
+        migrate_keys_to_system_dir(data_dir)?;
+        if let Some(key) = add_key {
+            let path = crate::ssh_server::add_authorized_key(key, Some(data_dir))?;
+            eprintln!("Authorized key saved to {}", path.display());
+        }
+
+        // 4. Atomically swap `gliff-win.exe.new` -> `gliff-win.exe` (rename-swap
         //    with retries handles Defender scans / closing image handles).
         let installed_exe = if need_replace {
             super::replace_binary_atomically(
@@ -2070,9 +2306,9 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::data_dir_policy::{
-        bin_entry_kind, data_dir_entry_kind, is_trusted_owner_sid, validate_data_dir_entries,
-        validate_data_dir_location, validate_hardenable_data_dir, EntryKind, NormPath,
-        ProtectedRoots,
+        bin_entry_kind, data_dir_entry_kind, is_dacl_sddl_restricted_to_trusted,
+        is_trusted_owner_sid, validate_data_dir_entries, validate_data_dir_location,
+        validate_hardenable_data_dir, EntryKind, NormPath, ProtectedRoots,
     };
     use super::*;
 
@@ -2210,23 +2446,95 @@ mod tests {
     }
 
     #[test]
-    fn trusted_owner_sids_are_system_admins_and_trusted_installer() {
+    fn trusted_owner_sids_include_domain_and_enterprise_admins() {
         assert!(is_trusted_owner_sid("S-1-5-18"));
         assert!(is_trusted_owner_sid("S-1-5-32-544"));
         assert!(is_trusted_owner_sid(
             "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+        ));
+        assert!(is_trusted_owner_sid(
+            "S-1-5-21-1004336348-1177238915-682003330-512"
+        ));
+        assert!(is_trusted_owner_sid(
+            "S-1-5-21-1004336348-1177238915-682003330-519"
+        ));
+        assert!(is_trusted_owner_sid(
+            "s-1-5-21-1004336348-1177238915-682003330-512"
         ));
         for sid in [
             "S-1-5-32-545",
             "S-1-5-11",
             "S-1-1-0",
             "S-1-5-21-1004336348-1177238915-682003330-1001",
+            "S-1-5-21-1004336348-1177238915-682003330-513",
+            "S-1-5-21-1004336348-1177238915-682003330-500",
+            "S-1-5-21-1004336348-1177238915-512",
+            "S-1-5-21-1004336348-1177238915-682003330-1-512",
+            "S-1-5-21-abc-1177238915-682003330-512",
             "S-1-5-19",
             "S-1-5-20",
             "",
         ] {
             assert!(!is_trusted_owner_sid(sid), "{sid}");
         }
+    }
+
+    #[test]
+    fn dacl_sddl_check_requires_protected_admin_only_aces() {
+        for good in [
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)",
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;DA)(A;OICI;FA;;;EA)",
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-1004336348-1177238915-682003330-512)",
+            "D:P(D;;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        ] {
+            assert!(
+                is_dacl_sddl_restricted_to_trusted(good),
+                "{good} must be accepted as protected"
+            );
+        }
+        for bad in [
+            // Missing P (inherits from %ProgramData% -> Users can create files).
+            "D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            // Non-admin trustee granted access.
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)",
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;WD)",
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;AU)",
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-1004336348-1177238915-682003330-1001)",
+            // Conditional/object/malformed ACEs or empty DACLs.
+            "D:P",
+            "D:P(D;;FA;;;WD)",
+            "D:P(XA;OICI;FA;;;BA;true)",
+            "D:P(A;OICI;FA;;;SY)trailing",
+            "",
+        ] {
+            assert!(
+                !is_dacl_sddl_restricted_to_trusted(bad),
+                "{bad} must NOT be accepted as protected"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_key_validation_rejects_quotes_newlines_and_invalid_keys() {
+        let valid =
+            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .to_openssh()
+                .unwrap();
+        validate_forwarded_key(&valid).unwrap();
+        // Benign trailing whitespace/CRLF from reading a `.pub` file is trimmed before forwarding.
+        validate_forwarded_key(&format!("{valid}\r\n")).unwrap();
+        assert!(validate_forwarded_key("").is_err());
+        assert!(validate_forwarded_key("   ").is_err());
+        assert!(validate_forwarded_key("not-a-valid-key").is_err());
+        assert!(validate_forwarded_key(&format!("{valid} \"bad\"")).is_err());
+        assert!(validate_forwarded_key(&format!("{valid}\n{valid}")).is_err());
+        assert!(validate_forwarded_key(&format!("{valid}\rfoo")).is_err());
+        assert!(validate_forwarded_key(&format!("{valid}\0")).is_err());
     }
 
     #[test]

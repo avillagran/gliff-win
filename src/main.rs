@@ -193,18 +193,7 @@ fn main() -> Result<()> {
 
     init_logging(cli.log_file.as_deref());
 
-    if let Some(key) = &cli.add_key {
-        let path = ssh_server::add_authorized_key(key, cli.data_dir.as_deref())?;
-        eprintln!("Authorized key saved to {}", path.display());
-        if !cli.install && !cli.cua_settings().is_requested() {
-            return Ok(());
-        }
-    }
-
     let cua_settings = cli.cua_settings();
-    if cli.is_cua_only() {
-        return cua::apply_blocking(&cua::data_dir(cli.data_dir.as_deref()), &cua_settings);
-    }
 
     if cli.install {
         return service::install(
@@ -212,7 +201,20 @@ fn main() -> Result<()> {
             cli.data_dir.as_deref(),
             prompt_new_keys,
             &cua_settings,
+            cli.add_key.as_deref(),
         );
+    }
+
+    if let Some(key) = &cli.add_key {
+        let path = ssh_server::add_authorized_key(key, cli.data_dir.as_deref())?;
+        eprintln!("Authorized key saved to {}", path.display());
+        if !cua_settings.is_requested() {
+            return Ok(());
+        }
+    }
+
+    if cli.is_cua_only() {
+        return cua::apply_blocking(&cua::data_dir(cli.data_dir.as_deref()), &cua_settings);
     }
     if cli.uninstall {
         return service::uninstall();
