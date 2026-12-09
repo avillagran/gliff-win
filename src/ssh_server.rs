@@ -629,38 +629,26 @@ impl Handler for ClientHandler {
             let handle = session.handle();
             let stream = channel.into_stream();
             tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                use tokio::io::AsyncWriteExt;
 
-                let (mut rd, mut wr) = tokio::io::split(stream);
+                let mut wr = stream;
                 let mut loopback = crate::audio::start_loopback();
-                let mut sink = [0u8; 64];
                 let mut exit_code = 0u32;
 
-                loop {
-                    tokio::select! {
-                        biased;
-                        read = rd.read(&mut sink) => {
-                            if matches!(read, Ok(0) | Err(_)) {
+                while let Some(item) = loopback.rx.recv().await {
+                    match item {
+                        Ok(pcm) => {
+                            if wr.write_all(&pcm).await.is_err() {
                                 break;
                             }
                         }
-                        item = loopback.rx.recv() => {
-                            match item {
-                                Some(Ok(pcm)) => {
-                                    if wr.write_all(&pcm).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Some(Err(err)) => {
-                                    tracing::warn!(%err, "audio loopback failed");
-                                    let _ = handle
-                                        .extended_data(channel_id, 1, format!("gliff-win: {err}\n"))
-                                        .await;
-                                    exit_code = 1;
-                                    break;
-                                }
-                                None => break,
-                            }
+                        Err(err) => {
+                            tracing::warn!(%err, "audio loopback failed");
+                            let _ = handle
+                                .extended_data(channel_id, 1, format!("gliff-win: {err}\n"))
+                                .await;
+                            exit_code = 1;
+                            break;
                         }
                     }
                 }
