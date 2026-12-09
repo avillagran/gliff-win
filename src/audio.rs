@@ -445,9 +445,9 @@ mod win_impl {
             let mut frames = 0u32;
             let mut flags = 0u32;
             // SAFETY: Pointers are valid stack locals; buffer released below.
-            if let Err(e) =
-                unsafe { capture.GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None) }
-            {
+            let got =
+                unsafe { capture.GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None) };
+            if let Err(e) = got {
                 break Err(e.into());
             }
 
