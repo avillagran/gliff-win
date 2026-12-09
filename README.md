@@ -14,7 +14,7 @@ Text stays sharp. Just like Gliff on Linux, `gliff-win` sends full-resolution co
 - **Full control over Task Manager, UAC, and Lock Screen:** `--install` registers `gliff-win` as an elevated Windows `SYSTEM` service (`GliffWin`) that starts at boot and follows transitions across the Secure Desktop.
 - **Multi-monitor, combined desktop, and simultaneous clients:** Open individual displays (`winpc`, `2@winpc`, `3@winpc`), composite every monitor into one continuous virtual desktop (`all@winpc`), or connect multiple Linux machines at the same time through a shared per-output DXGI capture hub.
 - **Native input, hardware cursor, and bidirectional clipboard:** Evdev → PS/2 Set 1 scancodes, absolute virtual-desktop pointer via `SendInput`, DXGI cursor shapes, and lazy clipboard sharing (UTF-8 text, PNG images, and files via `CF_HDROP`).
-- **Opt-in computer-use agent (CUA) control:** Let an AI agent on Linux or macOS drive the Windows desktop over the same SSH connection through the official [`cua-driver`](https://github.com/trycua/cua) MCP server. It stays off until the host owner enables it (see [CUA agent control](#cua-agent-control)).
+- **Computer-use agent (CUA) control:** Let an AI agent on Linux or macOS drive the Windows desktop over the same SSH connection through the official [`cua-driver`](https://github.com/trycua/cua) MCP server. It is enabled by default in **Background (Standard)** mode for already-authorized SSH keys; disable it anytime with `--disable-cua` (see [CUA agent control](#cua-agent-control)).
 
 ## Resource usage vs. RustDesk
 
@@ -105,7 +105,16 @@ ssh winpc status     # Show version, PID, elevation status (SYSTEM), CUA state, 
 
 ## CUA agent control
 
-`gliff-win` can expose the Windows desktop to a computer-use agent through the official [`cua-driver`](https://github.com/trycua/cua) MCP server, using the shared `gliff-cua` integration from Gliff. It starts **enabled by default** in `standard` mode for already-authorized SSH keys (persisted in `C:\ProgramData\gliff-win\cua.json`), and you can disable it at any time with `--disable-cua`.
+`gliff-win` can expose the Windows desktop to a computer-use agent through the official [`cua-driver`](https://github.com/trycua/cua) MCP server, using the shared `gliff-cua` integration from Gliff. It starts **enabled by default** in **Background (Standard)** mode for already-authorized SSH keys (persisted in `C:\ProgramData\gliff-win\cua.json`), and you can disable it at any time with `--disable-cua`.
+
+The driver has two permission modes:
+
+| Mode | `--cua-permission-mode` | What the agent can do |
+| --- | --- | --- |
+| **Background (Standard)** | `standard` (default) | Routine automation runs without prompts; `cua-driver` still asks before the actions it treats as sensitive. |
+| **Full Control (Unrestricted)** | `unrestricted` | `cua-driver` runs with every approval bypassed, so a prompt injection (such as text on a web page the agent reads) can make the agent do anything. Only use it on a machine you are willing to hand over completely. |
+
+Security model: the `GliffWin` service runs as `NT AUTHORITY\SYSTEM` and launches the server elevated inside the interactive console session (Session 1+), so an agent session acts with full `SYSTEM` rights on the desktop, including UAC prompts and the lock screen. To keep that safe, `--install` (and every service start) locks `C:\ProgramData\gliff-win` down to a protected ACL that grants access only to `SYSTEM` and Administrators, so standard users cannot read the SSH host key or plant `authorized_keys`, `cua.json`, or a `bin\cua-driver.exe`. The service only starts `cua-driver.exe` from that directory or from next to `gliff-win.exe`, never from `PATH`, and the server and every driver process it starts run in a Job Object that kills them when the service stops. Changing CUA settings therefore needs an Administrator terminal.
 
 Install `gliff-win` with the verified driver pre-installed in one step (one UAC prompt):
 
@@ -118,10 +127,12 @@ Or with the install script, which waits for the elevated installer and reports f
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/avillagran/gliff-win/main/scripts/install.ps1))) -InstallCua
 # Same thing for `irm | iex`: $env:GLIFF_WITH_CUA = 1
-# More options: -DisableCua, -CuaMode Unrestricted, -AddKey "ssh-ed25519 AAAA...", -NoPromptNewKeys, -Url <custom gliff-win.exe>
+# More options: -DisableCua, -CuaMode Unrestricted, -AddKey "ssh-ed25519 AAAA...", -NoPromptNewKeys,
+#   -Url <custom gliff-win.exe>, -Sha256 <expected hash of gliff-win.exe>
+# Environment equivalents: GLIFF_DISABLE_CUA=1, GLIFF_CUA_PERMISSION_MODE (or GLIFF_CUA_MODE), GLIFF_SHA256
 ```
 
-`--install-cua` downloads the official `cua-driver.exe`, verifies its SHA-256 against the release checksums, and installs it to `C:\ProgramData\gliff-win\bin\cua-driver.exe`. `--cua-permission-mode standard|unrestricted` picks the driver's approval profile (`standard` by default; `unrestricted` bypasses every driver approval, so only use it on a machine you are willing to hand over completely).
+`--install-cua` downloads the official `cua-driver.exe`, verifies its SHA-256 against the release checksums, and installs it to `C:\ProgramData\gliff-win\bin\cua-driver.exe`. `--cua-permission-mode standard|unrestricted` picks the mode from the table above (**Background (Standard)** by default); the next agent session starts the driver in the new mode.
 
 Toggle it later from an Administrator terminal. The running service picks up the change on the next agent request, with no restart:
 
@@ -158,7 +169,7 @@ Why this works on Windows: the `GliffWin` service runs `gliff-win.exe` inside th
 | `--add-key "<pubkey>"` | Add an OpenSSH public key to `authorized_keys` (can be combined with `--install`). |
 | `--allow-cua` | Enable CUA agent control in `cua.json` under the data directory and exit (or apply as part of `--install`). |
 | `--disable-cua` | Disable CUA agent control, stop the driver and every agent session, and exit (or apply as part of `--install`). |
-| `--cua-permission-mode standard\|unrestricted` | Persist the CUA driver permission mode (`standard` by default). |
+| `--cua-permission-mode standard\|unrestricted` | Persist the CUA driver permission mode: `standard` = Background (Standard, the default), `unrestricted` = Full Control (Unrestricted). |
 | `--install-cua` | Download and SHA-256-verify the official `cua-driver.exe` into `<data dir>\bin\` (standalone or with `--install`). |
 | `--no-prompt-new-keys` | Disable the interactive Windows desktop confirmation prompt for unknown SSH keys. |
 | `--ssh 0.0.0.0:2222` | Embedded SSH server bind address (default `0.0.0.0:2222`). |

@@ -630,6 +630,23 @@ impl Handler for ClientHandler {
                 .await;
         }
 
+        // A malformed CUA line (`--cua-mcp --bogus`, `--cua-statu`) is an
+        // error, never a video session request that would start capturing
+        // the desktop.
+        if is_malformed_cua_command(trimmed) {
+            session.channel_success(channel_id)?;
+            let handle = session.handle();
+            drop(channel);
+            let msg = format!("gliff-win: invalid CUA command: {trimmed}\n");
+            let _ = handle.extended_data(channel_id, 1, msg).await;
+            let _ = handle
+                .exit_status_request(channel_id, gliff_cua::EXIT_ERROR)
+                .await;
+            let _ = handle.eof(channel_id).await;
+            let _ = handle.close(channel_id).await;
+            return Ok(());
+        }
+
         // Convenience utilities:
         // - `ssh winpc status` prints PID, elevation (for Task Manager/UAC), CUA, and displays
         // - `ssh winpc displays` prints attached Windows displays
@@ -821,10 +838,46 @@ pub fn parse_user_output(user: &str) -> Option<String> {
     Some(idx.to_string())
 }
 
+/// Whether `cmdline` tries to be a CUA command but is not a valid one, so it
+/// must be refused instead of falling through to the video pipeline.
+fn is_malformed_cua_command(cmdline: &str) -> bool {
+    gliff_cua::parse_exec_command(cmdline).is_none() && gliff_cua::looks_like_cua_command(cmdline)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gliff_sw::VideoMode;
+
+    #[test]
+    fn malformed_cua_commands_never_fall_through_to_video() {
+        for bad in [
+            "gliff-server --cua-mcp --bogus",
+            "--cua-statu",
+            "gliff-win.exe --cua-install --cua-version",
+            "--cua-install --cua-version=not a version",
+            "cua-mcp extra",
+            "gliff-server --stdio; --cua-stop",
+        ] {
+            assert!(gliff_cua::looks_like_cua_command(bad), "{bad}");
+            assert!(gliff_cua::parse_exec_command(bad).is_none(), "{bad}");
+            assert!(is_malformed_cua_command(bad), "{bad}");
+        }
+        // Valid CUA commands take the CUA path, and video requests stay video.
+        for good in ["gliff-server --cua-mcp", "--cua-status", "--cua-stop"] {
+            assert!(gliff_cua::parse_exec_command(good).is_some(), "{good}");
+            assert!(!is_malformed_cua_command(good), "{good}");
+        }
+        for video in [
+            "",
+            "gliff-server --stdio",
+            "gliff-server --stdio --output DISPLAY2 --video cpu",
+            "status",
+            "displays",
+        ] {
+            assert!(!is_malformed_cua_command(video), "{video:?}");
+        }
+    }
 
     #[test]
     fn parses_gliff_exec_flags() {

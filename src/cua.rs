@@ -66,8 +66,19 @@ pub fn data_dir(override_dir: Option<&Path>) -> PathBuf {
 }
 
 /// The shared manager for a server or CLI run rooted at `data_dir`.
+///
+/// The `GliffWin` service runs the server as `SYSTEM`, so it is a privileged
+/// host: `cua-driver.exe` is only taken from the managed install under
+/// `data_dir` or from next to `gliff-win.exe`, never from `PATH` or from a
+/// `driver_bin` that points anywhere else.
 pub fn manager(data_dir: &Path) -> CuaManager {
-    CuaManager::new(HostOptions::new(CuaPaths::default_for_host(Some(data_dir))))
+    CuaManager::new(host_options(data_dir))
+}
+
+fn host_options(data_dir: &Path) -> HostOptions {
+    let mut opts = HostOptions::new(CuaPaths::default_for_host(Some(data_dir)));
+    opts.privileged_host = true;
+    opts
 }
 
 /// Apply `settings` through `manager` and return one line per change made.
@@ -82,6 +93,10 @@ pub async fn apply(manager: &CuaManager, settings: &CuaSettings) -> Result<Vec<S
             .set_permission_mode(mode)
             .await
             .context("saving the CUA permission mode")?;
+        // Stop the daemons this process can reach that may still run in the
+        // old mode; a server also restarts its own daemon in the new mode on
+        // the next session.
+        manager.stop().await;
         report.push(format!("CUA permission mode set to {mode} ({config_file})"));
     }
     if settings.allow {
@@ -131,6 +146,16 @@ pub fn apply_blocking(data_dir: &Path, settings: &CuaSettings) -> Result<()> {
         eprintln!("{line}");
     }
     Ok(())
+}
+
+/// Best-effort kill switch for `--uninstall`: cut every CUA session and stop
+/// the driver daemons this process can reach.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn stop_blocking(data_dir: &Path) -> Result<gliff_cua::CuaStopResult> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(rt.block_on(manager(data_dir).stop()))
 }
 
 /// One-line CUA summary for `ssh winpc status`.
@@ -202,6 +227,7 @@ mod tests {
         assert_eq!(data_dir(Some(dir)), dir);
         assert_eq!(data_dir(None), system_data_dir());
         let m = manager(dir);
+        assert!(m.options().privileged_host);
         assert_eq!(m.paths().config_file, dir.join("cua.json"));
         assert_eq!(
             m.paths().managed_bin,

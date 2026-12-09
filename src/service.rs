@@ -69,6 +69,37 @@ fn replace_binary_atomically(
     }
 }
 
+/// Quote `arg` as one argument for the Windows command-line parser
+/// (`CommandLineToArgvW` / the MSVC CRT): backslashes are literal except
+/// before a double quote, so the run before an embedded quote and the
+/// trailing run before the closing quote are doubled. Without this,
+/// `--data-dir "C:\data\"` would swallow the closing quote and every
+/// argument after it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quote_win_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
 #[cfg(not(windows))]
 pub fn install(
     _ssh_addr: &str,
@@ -96,6 +127,8 @@ pub use win::{install, run_service, uninstall};
 mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::OnceLock;
@@ -104,17 +137,29 @@ mod win {
     use anyhow::{anyhow, bail, Context, Result};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING,
-        ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR, WAIT_EVENT,
+        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING,
+        ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, NO_ERROR, WAIT_EVENT,
         WAIT_OBJECT_0,
     };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
+    };
     use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
-        TOKEN_ALL_ACCESS,
+        DuplicateTokenEx, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, InitializeAcl,
+        SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, ACL,
+        ACL_REVISION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ALL_ACCESS,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::RemoteDesktop::{
         ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
@@ -134,14 +179,15 @@ mod win {
     };
     use windows::Win32::System::Threading::{
         CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
-        OpenProcessToken, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
-        CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_ALL_ACCESS, PROCESS_INFORMATION,
-        PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESHOWWINDOW,
-        STARTUPINFOW,
+        OpenProcessToken, ResumeThread, SetEvent, TerminateProcess, WaitForMultipleObjects,
+        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
+        PROCESS_ALL_ACCESS, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
+    use super::quote_win_arg;
     use crate::cua::CuaSettings;
     use crate::platform::{data_dir as user_data_dir, is_elevated, system_data_dir};
 
@@ -270,6 +316,211 @@ mod win {
                 let _ = unsafe { CloseServiceHandle(self.0) };
             }
         }
+    }
+
+    /// Protected DACL for the data directory: Full Access for `SYSTEM` and the
+    /// built-in Administrators only, inherited by every file and folder below
+    /// it; `P` stops `%ProgramData%`'s inheritable "Users may create files"
+    /// ACEs from reaching it. The owner becomes Administrators, so a standard
+    /// user who pre-created the directory loses the owner's implicit right to
+    /// rewrite the DACL.
+    const DATA_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+
+    /// A security descriptor allocated by
+    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW`, freed with `LocalFree`.
+    struct LocalSecurityDescriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for LocalSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                // SAFETY: The descriptor was allocated with LocalAlloc by
+                // ConvertStringSecurityDescriptorToSecurityDescriptorW and is freed once.
+                let _ = unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
+            }
+        }
+    }
+
+    /// Open `path` itself (never a reparse point's target) for changing its
+    /// owner and DACL, and return it with its attributes.
+    fn open_for_acl(path: &Path) -> Result<(std::fs::File, std::fs::Metadata)> {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .with_context(|| format!("open {} to change its permissions", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!(
+                "{} is a symbolic link, junction, or other reparse point; refusing to trust it \
+                 (remove it and run --install again)",
+                path.display()
+            );
+        }
+        Ok((file, meta))
+    }
+
+    /// Restrict `dir` (created if missing) to `SYSTEM` and Administrators.
+    ///
+    /// The directory and everything below it get Administrators as owner;
+    /// the directory gets the protected [`DATA_DIR_SDDL`] DACL and every
+    /// entry below it loses its explicit ACEs and inherits that DACL, so no
+    /// file a standard user planted earlier (an `authorized_keys`, a
+    /// `bin\cua-driver.exe`) stays writable by them. Each object is changed
+    /// through a handle opened on the object itself, and the walk refuses
+    /// any symbolic link, junction, or other reparse point instead of
+    /// following it.
+    fn harden_data_dir_acl(dir: &Path) -> Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                bail!(
+                    "{} is a symbolic link, junction, or other reparse point; refusing to use it \
+                     as the data directory",
+                    dir.display()
+                );
+            }
+        }
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        // Refuse a planted link anywhere below before setting the DACL, whose
+        // inheritance propagation walks the existing children.
+        ensure_no_reparse_points(dir)?;
+
+        let sddl_w = to_wide(DATA_DIR_SDDL);
+        let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl_w` is NUL-terminated UTF-16 and `raw_sd` is a live out slot; the
+        // returned descriptor is owned (and LocalFree'd) by `LocalSecurityDescriptor`.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut raw_sd,
+                None,
+            )
+        }
+        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")?;
+        let sd = LocalSecurityDescriptor(raw_sd);
+
+        let mut owner = PSID::default();
+        let mut owner_defaulted = windows::core::BOOL::default();
+        // SAFETY: `sd.0` is a valid self-relative descriptor; the out pointers are live.
+        unsafe { GetSecurityDescriptorOwner(sd.0, &mut owner, &mut owner_defaulted) }
+            .context("GetSecurityDescriptorOwner failed")?;
+        let mut dacl_present = windows::core::BOOL::default();
+        let mut dacl_defaulted = windows::core::BOOL::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: `sd.0` is a valid self-relative descriptor; the out pointers are live.
+        unsafe {
+            GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        }
+        .context("GetSecurityDescriptorDacl failed")?;
+        if !dacl_present.as_bool() || dacl.is_null() || owner.0.is_null() {
+            bail!("the data directory security descriptor has no owner or DACL");
+        }
+
+        let (root, meta) = open_for_acl(dir)?;
+        if !meta.is_dir() {
+            bail!("{} is not a directory", dir.display());
+        }
+        // SAFETY: `root` is an open handle with WRITE_DAC | WRITE_OWNER; `owner` and `dacl`
+        // point into `sd`, which outlives the call. Setting the DACL propagates its
+        // inheritable ACEs to the existing children.
+        unsafe {
+            SetSecurityInfo(
+                HANDLE(root.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                Some(owner),
+                None,
+                Some(dacl.cast_const()),
+                None,
+            )
+        }
+        .ok()
+        .with_context(|| format!("SetSecurityInfo({}) failed", dir.display()))?;
+        drop(root);
+
+        // An empty explicit DACL: with UNPROTECTED_DACL_SECURITY_INFORMATION each
+        // child keeps only the ACEs it inherits from the directory above.
+        // `InitializeAcl` needs a DWORD-aligned buffer.
+        let mut empty_acl = [0u32; 2];
+        let empty_acl_ptr = empty_acl.as_mut_ptr().cast::<ACL>();
+        // SAFETY: `empty_acl` is 8 bytes (`size_of::<ACL>()`), DWORD-aligned, and writable.
+        unsafe {
+            InitializeAcl(
+                empty_acl_ptr,
+                std::mem::size_of::<ACL>() as u32,
+                ACL_REVISION,
+            )
+        }
+        .context("InitializeAcl failed")?;
+        reset_children_acl(dir, owner, empty_acl_ptr.cast_const())
+    }
+
+    /// Fail if any entry below `dir` is a symbolic link, junction, or other
+    /// reparse point; never descends into one.
+    fn ensure_no_reparse_points(dir: &Path) -> Result<()> {
+        let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
+        for entry in entries {
+            let path = entry
+                .with_context(|| format!("list {}", dir.display()))?
+                .path();
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("stat {}", path.display()))?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                bail!(
+                    "{} is a symbolic link, junction, or other reparse point; refusing to trust \
+                     the data directory (remove it and run --install again)",
+                    path.display()
+                );
+            }
+            if meta.is_dir() {
+                ensure_no_reparse_points(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give every entry below `dir` the owner `owner` and only inherited ACEs,
+    /// depth first, without following reparse points.
+    fn reset_children_acl(dir: &Path, owner: PSID, empty_acl: *const ACL) -> Result<()> {
+        let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
+        for entry in entries {
+            let path = entry
+                .with_context(|| format!("list {}", dir.display()))?
+                .path();
+            let (file, meta) = open_for_acl(&path)?;
+            // SAFETY: `file` is an open handle with WRITE_DAC | WRITE_OWNER; `owner` points
+            // into the caller's live security descriptor and `empty_acl` to its live,
+            // initialized empty ACL.
+            unsafe {
+                SetSecurityInfo(
+                    HANDLE(file.as_raw_handle()),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION
+                        | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                    Some(owner),
+                    None,
+                    Some(empty_acl),
+                    None,
+                )
+            }
+            .ok()
+            .with_context(|| format!("SetSecurityInfo({}) failed", path.display()))?;
+            drop(file);
+            if meta.is_dir() {
+                reset_children_acl(&path, owner, empty_acl)?;
+            }
+        }
+        Ok(())
     }
 
     /// Copy existing SSH host key & authorized_keys from the installing user's
@@ -410,9 +661,10 @@ mod win {
         cua: &CuaSettings,
     ) -> Result<()> {
         if !is_elevated() {
-            let mut args = format!("--install --ssh \"{ssh_addr}\"");
+            let mut args = format!("--install --ssh {}", quote_win_arg(ssh_addr));
             if let Some(d) = data_dir {
-                args.push_str(&format!(" --data-dir \"{}\"", d.display()));
+                args.push_str(" --data-dir ");
+                args.push_str(&quote_win_arg(&d.to_string_lossy()));
             }
             if !prompt_new_keys {
                 args.push_str(" --no-prompt-new-keys");
@@ -427,6 +679,15 @@ mod win {
         let data_dir = data_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(system_data_dir);
+        // Lock the data directory down before anything (even the install log)
+        // is written into it: the service runs as SYSTEM and trusts the SSH
+        // keys, `cua.json`, and `bin\cua-driver.exe` it finds there.
+        harden_data_dir_acl(&data_dir).with_context(|| {
+            format!(
+                "securing {} (Administrators and SYSTEM only)",
+                data_dir.display()
+            )
+        })?;
         append_install_log(
             &data_dir,
             &format!(
@@ -556,10 +817,10 @@ mod win {
 
         // 5. Register or update the GliffWin Windows Service (`SERVICE_AUTO_START`).
         let mut bin_path = format!(
-            "\"{}\" --service --ssh \"{}\" --data-dir \"{}\"",
+            "\"{}\" --service --ssh {} --data-dir {}",
             installed_exe.display(),
-            ssh_addr,
-            data_dir.display()
+            quote_win_arg(ssh_addr),
+            quote_win_arg(&data_dir.to_string_lossy())
         );
         if !prompt_new_keys {
             bin_path.push_str(" --no-prompt-new-keys");
@@ -684,6 +945,17 @@ mod win {
     pub fn uninstall() -> Result<()> {
         if !is_elevated() {
             return relaunch_elevated("--uninstall");
+        }
+        // Best effort: cut CUA sessions and stop the driver daemons this
+        // process can reach before the service goes away. The worker's own
+        // daemon also dies with the worker's Job Object when the service stops.
+        match crate::cua::stop_blocking(&system_data_dir()) {
+            Ok(r) if r.stopped_daemon || r.disconnected_clients > 0 => eprintln!(
+                "Stopped computer use ({} session(s) cut).",
+                r.disconnected_clients
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!("warning: stopping computer use failed: {e:#}"),
         }
         let svc_name_w = to_wide(SERVICE_NAME);
         // SAFETY: Valid SCM open request.
@@ -849,8 +1121,18 @@ mod win {
             set_status(SERVICE_STOPPED, 1);
             return;
         };
-        let _ = std::fs::create_dir_all(&cfg.data_dir);
+        // Re-apply the SYSTEM + Administrators-only DACL on every start, before
+        // the worker reads keys or launches cua-driver from the data directory.
+        // A failure is logged rather than fatal so remote access stays up; the
+        // install already refused an unsafe directory.
+        let harden_err = harden_data_dir_acl(&cfg.data_dir).err();
         set_status(SERVICE_RUNNING, NO_ERROR.0);
+        if let Some(e) = harden_err {
+            append_service_log(
+                &cfg.data_dir,
+                &format!("warning: securing the data directory failed: {e:#}"),
+            );
+        }
 
         supervise_console_worker(cfg, stop_h, sess_h);
 
@@ -930,8 +1212,60 @@ mod win {
         count
     }
 
+    /// The console worker and the Job Object holding it and everything it
+    /// starts (`cua-driver.exe`, key-approval prompts). The job is created
+    /// with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping the worker (on a
+    /// session switch, a service stop, or the service process dying) kills the
+    /// whole tree and leaves no orphan holding the desktop or input.
+    struct Worker {
+        process: OwnedHandle,
+        /// `None` only if the job could not be set up (logged at launch).
+        _job: Option<OwnedHandle>,
+        session: u32,
+    }
+
+    impl Worker {
+        /// Terminate the worker and wait briefly for it to release its image
+        /// and log handles; dropping `self` then closes the job, which kills
+        /// every remaining process in it.
+        fn terminate(self) {
+            // SAFETY: `process` is our live child process handle from CreateProcessAsUserW.
+            let _ = unsafe { TerminateProcess(self.process.0, 0) };
+            // SAFETY: Same handle; it has SYNCHRONIZE access.
+            let _ = unsafe { WaitForSingleObject(self.process.0, 2000) };
+        }
+    }
+
+    /// An anonymous Job Object that kills every process in it when its last
+    /// handle closes.
+    fn create_kill_on_close_job() -> Result<OwnedHandle> {
+        // SAFETY: Anonymous job with default security; the handle is owned by OwnedHandle.
+        let job =
+            unsafe { CreateJobObjectW(None, PCWSTR::null()) }.context("CreateJobObjectW failed")?;
+        let job = OwnedHandle(job);
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: `job.0` is a valid job handle and `limits` is a live, initialized
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
+        unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .context("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed")?;
+        Ok(job)
+    }
+
     fn supervise_console_worker(cfg: &ServiceConfig, stop_h: HANDLE, sess_h: HANDLE) {
-        let mut child: Option<(OwnedHandle, u32)> = None;
+        let mut child: Option<Worker> = None;
         append_service_log(
             &cfg.data_dir,
             &format!("service started (ssh={})", cfg.ssh_addr),
@@ -941,30 +1275,30 @@ mod win {
             // SAFETY: WTSGetActiveConsoleSessionId has no preconditions.
             let active_session = unsafe { WTSGetActiveConsoleSessionId() };
 
-            // Terminate child if the active console session switched.
-            if let Some((proc_h, launched_session)) = &child {
-                if *launched_session != active_session {
+            // Terminate the worker tree if the active console session switched.
+            if let Some(launched_session) = child.as_ref().map(|w| w.session) {
+                if launched_session != active_session {
                     append_service_log(
                         &cfg.data_dir,
                         &format!("console session changed {launched_session} -> {active_session}"),
                     );
-                    // SAFETY: Terminating our own child worker process on session switch.
-                    let _ = unsafe { TerminateProcess(proc_h.0, 0) };
-                    child = None;
+                    if let Some(worker) = child.take() {
+                        worker.terminate();
+                    }
                 }
             }
 
             // Spawn child inside the active console session if not running.
             if child.is_none() && active_session != 0xFFFF_FFFF {
                 match launch_in_session(cfg, active_session) {
-                    Ok(proc_h) => {
+                    Ok(worker) => {
                         append_service_log(
                             &cfg.data_dir,
                             &format!(
                                 "launched elevated worker in console session {active_session}"
                             ),
                         );
-                        child = Some((proc_h, active_session));
+                        child = Some(worker);
                     }
                     Err(e) => {
                         append_service_log(
@@ -983,20 +1317,20 @@ mod win {
                 }
             }
 
-            if let Some((proc_h, _)) = &child {
-                let handles = [stop_h, sess_h, proc_h.0];
+            if let Some(worker) = &child {
+                let handles = [stop_h, sess_h, worker.process.0];
                 // SAFETY: All three handles are valid kernel handles.
                 let wait = unsafe { WaitForMultipleObjects(&handles, false, 2000) };
                 if wait == WAIT_OBJECT_0 {
-                    // Stop requested: terminate worker and wait for it to release
-                    // image handles before reporting SERVICE_STOPPED to SCM.
-                    // SAFETY: Terminating and awaiting our own child worker on service stop.
-                    let _ = unsafe { TerminateProcess(proc_h.0, 0) };
-                    // SAFETY: `proc_h.0` is our live child process handle from CreateProcessAsUserW.
-                    let _ = unsafe { WaitForSingleObject(proc_h.0, 2000) };
+                    // Stop requested: terminate the worker tree and wait for it to
+                    // release image handles before reporting SERVICE_STOPPED to SCM.
+                    if let Some(worker) = child.take() {
+                        worker.terminate();
+                    }
                     break;
                 } else if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 2) {
-                    // Child exited unexpectedly; wait briefly before restarting.
+                    // Worker exited unexpectedly; dropping it closes the job and
+                    // kills anything it left behind. Wait briefly before restarting.
                     append_service_log(&cfg.data_dir, "worker process exited; restarting in 1.5s");
                     child = None;
                     // SAFETY: `stop_h` is valid.
@@ -1141,17 +1475,17 @@ mod win {
         Ok(primary_guard)
     }
 
-    fn launch_in_session(cfg: &ServiceConfig, session_id: u32) -> Result<OwnedHandle> {
+    fn launch_in_session(cfg: &ServiceConfig, session_id: u32) -> Result<Worker> {
         let primary_token_guard = duplicate_system_token_for_session(session_id)?;
 
         let exe = std::env::current_exe().context("resolve current executable path")?;
         let log_file = cfg.data_dir.join("gliff-win.log");
         let mut cmdline = format!(
-            "\"{}\" --ssh \"{}\" --data-dir \"{}\" --log-file \"{}\"",
+            "\"{}\" --ssh {} --data-dir {} --log-file {}",
             exe.display(),
-            cfg.ssh_addr,
-            cfg.data_dir.display(),
-            log_file.display()
+            quote_win_arg(&cfg.ssh_addr),
+            quote_win_arg(&cfg.data_dir.to_string_lossy()),
+            quote_win_arg(&log_file.to_string_lossy())
         );
         if !cfg.prompt_new_keys {
             cmdline.push_str(" --no-prompt-new-keys");
@@ -1167,6 +1501,8 @@ mod win {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        // Start suspended so the worker joins its Job Object before it can
+        // start any child process of its own.
         // SAFETY: `primary_token`, `cmdline_w`, `desktop_w`, `si`, and `pi` are all valid.
         unsafe {
             CreateProcessAsUserW(
@@ -1176,7 +1512,7 @@ mod win {
                 None,
                 None,
                 false,
-                DETACHED_PROCESS | CREATE_NO_WINDOW,
+                DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_SUSPENDED,
                 None,
                 PCWSTR::null(),
                 &si,
@@ -1184,18 +1520,64 @@ mod win {
             )
         }
         .context("CreateProcessAsUserW failed")?;
+        let process = OwnedHandle(pi.hProcess);
+        let thread = OwnedHandle(pi.hThread);
 
-        if !pi.hThread.is_invalid() && !pi.hThread.0.is_null() {
-            // SAFETY: Close unused initial thread handle returned by CreateProcessAsUserW.
-            let _ = unsafe { CloseHandle(pi.hThread) };
+        let job = match create_kill_on_close_job().and_then(|job| {
+            // SAFETY: `job.0` is a valid job handle and `process.0` our suspended child,
+            // opened with PROCESS_ALL_ACCESS by CreateProcessAsUserW.
+            unsafe { AssignProcessToJobObject(job.0, process.0) }
+                .context("AssignProcessToJobObject failed")?;
+            Ok(job)
+        }) {
+            Ok(job) => Some(job),
+            Err(e) => {
+                append_service_log(
+                    &cfg.data_dir,
+                    &format!(
+                        "warning: running the worker without a kill-on-close Job Object: {e:#}"
+                    ),
+                );
+                None
+            }
+        };
+
+        // SAFETY: `thread.0` is the suspended initial thread of our child.
+        if unsafe { ResumeThread(thread.0) } == u32::MAX {
+            let err = windows::core::Error::from_win32();
+            // SAFETY: Terminating our own child that never started running.
+            let _ = unsafe { TerminateProcess(process.0, 1) };
+            return Err(err).context("ResumeThread failed");
         }
-        Ok(OwnedHandle(pi.hProcess))
+        Ok(Worker {
+            process,
+            _job: job,
+            session: session_id,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_win_arg_survives_backslashes_and_quotes() {
+        assert_eq!(quote_win_arg(""), r#""""#);
+        assert_eq!(quote_win_arg("0.0.0.0:2222"), r#""0.0.0.0:2222""#);
+        assert_eq!(
+            quote_win_arg(r"C:\Program Files\gliff"),
+            r#""C:\Program Files\gliff""#
+        );
+        // A trailing backslash is doubled so it does not escape the closing quote.
+        assert_eq!(quote_win_arg(r"C:\data\"), r#""C:\data\\""#);
+        assert_eq!(quote_win_arg(r"C:\data\\"), r#""C:\data\\\\""#);
+        // Embedded quotes are escaped, with the backslashes before them doubled.
+        assert_eq!(quote_win_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_win_arg(r#"a\"b"#), r#""a\\\"b""#);
+        // Backslashes elsewhere stay literal.
+        assert_eq!(quote_win_arg(r"\\server\share"), r#""\\server\share""#);
+    }
 
     #[test]
     fn atomic_replace_handles_fresh_upgrade_and_rollback() {
