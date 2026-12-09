@@ -858,6 +858,9 @@ mod tests {
             "--cua-install --cua-version=not a version",
             "cua-mcp extra",
             "gliff-server --stdio; --cua-stop",
+            "--bogus --cua-status",
+            "--cua-mcp; rm -rf ~",
+            "--cua-install --cua-version ../bad",
         ] {
             assert!(gliff_cua::looks_like_cua_command(bad), "{bad}");
             assert!(gliff_cua::parse_exec_command(bad).is_none(), "{bad}");
@@ -868,6 +871,13 @@ mod tests {
             assert!(gliff_cua::parse_exec_command(good).is_some(), "{good}");
             assert!(!is_malformed_cua_command(good), "{good}");
         }
+        // Benign Gliff session flags a client may prepend are skipped, so the
+        // command parses instead of being rejected as malformed.
+        assert_eq!(
+            gliff_cua::parse_exec_command("--low-bandwidth --cua-status"),
+            Some(CuaCommand::Status)
+        );
+        assert!(!is_malformed_cua_command("--low-bandwidth --cua-status"));
         for video in [
             "",
             "gliff-server --stdio",

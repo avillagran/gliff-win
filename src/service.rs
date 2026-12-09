@@ -100,6 +100,312 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
+/// Where the service's data directory may live and what it may hold. Pure
+/// path and name rules, so they are tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod data_dir_policy {
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result};
+
+    /// What a data directory entry must be, judged by its name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum EntryKind {
+        File,
+        Dir,
+    }
+
+    /// Files gliff-win and gliff-cua keep at the top of the data directory.
+    const DATA_DIR_FILES: [&str; 4] = [
+        "authorized_keys",
+        "ssh_host_ed25519_key",
+        "cua.json",
+        ".cua-endpoint",
+    ];
+    /// The managed `cua-driver` directory inside the data directory.
+    const DATA_DIR_BIN: &str = "bin";
+
+    /// A temp file of an atomic write (`.cua.json.tmp-<pid>-<n>`).
+    fn is_temp_name(name: &str) -> bool {
+        name.contains(".tmp-")
+    }
+
+    /// What `name` must be to belong at the top of the data directory, or
+    /// `None` for an entry gliff-win never creates there.
+    pub(super) fn data_dir_entry_kind(name: &str) -> Option<EntryKind> {
+        let lower = name.to_ascii_lowercase();
+        if lower == DATA_DIR_BIN {
+            Some(EntryKind::Dir)
+        } else if DATA_DIR_FILES.contains(&lower.as_str())
+            || lower.ends_with(".log")
+            || is_temp_name(&lower)
+        {
+            Some(EntryKind::File)
+        } else {
+            None
+        }
+    }
+
+    /// What `name` must be to belong in `bin\`: the driver, its companions
+    /// (`cua-driver-uia.exe`), the `cua-driver.sha256` manifest, and the temp
+    /// files of their atomic writes. Never a subdirectory.
+    pub(super) fn bin_entry_kind(name: &str) -> Option<EntryKind> {
+        let lower = name.to_ascii_lowercase();
+        (lower.starts_with("cua-") || is_temp_name(&lower)).then_some(EntryKind::File)
+    }
+
+    /// The owners trusted for the data directory and what is in it: `SYSTEM`,
+    /// the built-in Administrators, and `TrustedInstaller`. A standard user can
+    /// never make any of them the owner of an object they create.
+    pub(super) fn is_trusted_owner_sid(sid: &str) -> bool {
+        const TRUSTED: [&str; 3] = [
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        ];
+        TRUSTED.iter().any(|t| t.eq_ignore_ascii_case(sid))
+    }
+
+    /// A path reduced for comparison the way Windows resolves it: `/` read as
+    /// `\`, verbatim (`\\?\`) prefixes dropped, ASCII lower-cased, and the
+    /// trailing dots and spaces Win32 strips from each component removed.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct NormPath {
+        /// `c:` for a drive path, `\\` for a UNC path, empty for a Unix path.
+        prefix: String,
+        comps: Vec<String>,
+    }
+
+    impl NormPath {
+        /// `None` for a relative, drive-relative (`C:foo`), or device path, or
+        /// one with a `.` or `..` component.
+        pub(super) fn parse(raw: &str) -> Option<Self> {
+            let s = raw.replace('/', "\\");
+            let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                rest.to_owned()
+            } else {
+                s
+            };
+            if s.starts_with(r"\\.\") || s.starts_with(r"\??\") {
+                return None;
+            }
+            let bytes = s.as_bytes();
+            let (prefix, rest) = if let Some(rest) = s.strip_prefix(r"\\") {
+                (r"\\".to_owned(), rest)
+            } else if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                (s[..2].to_ascii_lowercase(), &s[2..])
+            } else if !cfg!(windows) && s.starts_with('\\') {
+                (String::new(), s.as_str())
+            } else {
+                return None;
+            };
+            let mut comps = Vec::new();
+            for comp in rest.split('\\').filter(|c| !c.is_empty()) {
+                if comp == "." || comp == ".." {
+                    return None;
+                }
+                let trimmed = comp.trim_end_matches(['.', ' ']);
+                if trimmed.is_empty() {
+                    return None;
+                }
+                comps.push(trimmed.to_ascii_lowercase());
+            }
+            Some(Self { prefix, comps })
+        }
+
+        /// A drive root, a UNC share root, or `/`.
+        fn is_root(&self) -> bool {
+            if self.prefix == r"\\" {
+                self.comps.len() <= 2
+            } else {
+                self.comps.is_empty()
+            }
+        }
+
+        /// `self` is `other` or below it.
+        fn is_within(&self, other: &Self) -> bool {
+            self.prefix == other.prefix && self.comps.starts_with(&other.comps)
+        }
+    }
+
+    /// System locations a data directory must never be (or contain), and
+    /// those it must never be inside.
+    #[derive(Debug, Default)]
+    pub(super) struct ProtectedRoots {
+        /// The data directory may be below these, never one of them or above.
+        pub(super) exact_or_above: Vec<(String, NormPath)>,
+        /// The data directory may not be anywhere at or below these.
+        pub(super) at_or_below: Vec<(String, NormPath)>,
+    }
+
+    impl ProtectedRoots {
+        fn from_env() -> Self {
+            let get = |var: &str| {
+                std::env::var(var)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .and_then(|v| NormPath::parse(&v))
+            };
+            let mut roots = Self::default();
+            for var in [
+                "ProgramData",
+                "ALLUSERSPROFILE",
+                "SystemRoot",
+                "windir",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "PUBLIC",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramW6432",
+                "HOME",
+            ] {
+                if let Some(p) = get(var) {
+                    roots.exact_or_above.push((format!("%{var}%"), p));
+                }
+            }
+            if let Some(drive) = std::env::var("SystemDrive")
+                .ok()
+                .filter(|d| !d.trim().is_empty())
+            {
+                if let Some(users) = NormPath::parse(&format!(r"{}\Users", drive.trim())) {
+                    roots
+                        .exact_or_above
+                        .push((r"%SystemDrive%\Users".to_owned(), users));
+                }
+            }
+            for var in ["SystemRoot", "windir"] {
+                if let Some(p) = get(var) {
+                    roots.at_or_below.push((format!("%{var}%"), p));
+                }
+            }
+            roots
+        }
+    }
+
+    /// Refuse a `--data-dir` that is a filesystem root, a system or profile
+    /// directory (or an ancestor of one), or inside `%SystemRoot%`: hardening
+    /// replaces its owner and DACL, so it has to be a dedicated directory such
+    /// as `%ProgramData%\gliff-win`.
+    pub(super) fn validate_data_dir_location(dir: &Path, roots: &ProtectedRoots) -> Result<()> {
+        let hint = r"use a dedicated subdirectory such as %ProgramData%\gliff-win";
+        let raw = dir
+            .to_str()
+            .with_context(|| format!("{} is not a valid Unicode path", dir.display()))?;
+        let Some(norm) = NormPath::parse(raw) else {
+            anyhow::bail!(
+                "the data directory {raw} must be an absolute path without `.` or `..` ({hint})"
+            );
+        };
+        if norm.is_root() {
+            anyhow::bail!("the data directory {raw} is a drive or filesystem root ({hint})");
+        }
+        for (label, root) in &roots.exact_or_above {
+            if root.is_within(&norm) {
+                anyhow::bail!("the data directory {raw} is or contains {label} ({hint})");
+            }
+        }
+        for (label, root) in &roots.at_or_below {
+            if norm.is_within(root) {
+                anyhow::bail!("the data directory {raw} is inside {label} ({hint})");
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse an existing directory holding anything gliff-win does not create
+    /// there, so hardening never takes over (and locks the owner out of) an
+    /// unrelated folder. A missing directory passes. A data directory that is
+    /// itself a link passes too and is quarantined by the hardening, which
+    /// inspects links (and their owners) through no-follow handles; an entry
+    /// that is a link passes when its name is allowed, for the same reason.
+    pub(super) fn validate_data_dir_entries(dir: &Path) -> Result<()> {
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", dir.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        if !meta.is_dir() {
+            anyhow::bail!("the data directory {} is not a directory", dir.display());
+        }
+        let mut unknown = Vec::new();
+        collect_unknown_entries(dir, false, &mut unknown)?;
+        if !unknown.is_empty() {
+            let shown: Vec<_> = unknown
+                .iter()
+                .take(5)
+                .map(|p| p.display().to_string())
+                .collect();
+            let more = unknown.len().saturating_sub(shown.len());
+            anyhow::bail!(
+                "the data directory {} holds entries gliff-win does not create ({}{}); refusing to \
+                 take it over. Use a dedicated directory such as %ProgramData%\\gliff-win, or remove \
+                 them and run --install again",
+                dir.display(),
+                shown.join(", "),
+                if more > 0 {
+                    format!(", and {more} more")
+                } else {
+                    String::new()
+                }
+            );
+        }
+        Ok(())
+    }
+
+    /// Push every entry of `dir` that does not match the allowlist onto `out`,
+    /// descending into a real `bin` directory (never into a link).
+    fn collect_unknown_entries(dir: &Path, in_bin: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+        let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("stat {}", path.display()))?;
+            let expected = entry.file_name().to_str().and_then(|name| {
+                if in_bin {
+                    bin_entry_kind(name)
+                } else {
+                    data_dir_entry_kind(name)
+                }
+            });
+            let matches = match expected {
+                None => false,
+                Some(_) if file_type.is_symlink() => true,
+                Some(EntryKind::File) => file_type.is_file(),
+                Some(EntryKind::Dir) => file_type.is_dir(),
+            };
+            if !matches {
+                out.push(path);
+            } else if expected == Some(EntryKind::Dir) && file_type.is_dir() {
+                collect_unknown_entries(&path, true, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that `dir` may be hardened as the service's data directory: a
+    /// dedicated directory (never a root, system, or profile directory) that
+    /// is missing or holds only what gliff-win creates (`authorized_keys`,
+    /// `ssh_host_ed25519_key`, `cua.json`, `.cua-endpoint`, `bin\`, `*.log`,
+    /// and `*.tmp-*` files).
+    pub(super) fn validate_hardenable_data_dir(dir: &Path) -> Result<()> {
+        validate_data_dir_location(dir, &ProtectedRoots::from_env())?;
+        validate_data_dir_entries(dir)
+    }
+}
+
 #[cfg(not(windows))]
 pub fn install(
     _ssh_addr: &str,
@@ -127,7 +433,7 @@ pub use win::{install, run_service, uninstall};
 mod win {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicIsize, Ordering};
@@ -142,15 +448,16 @@ mod win {
         WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
-        SE_FILE_OBJECT,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows::Win32::Security::{
-        DuplicateTokenEx, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, InitializeAcl,
-        SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, ACL,
-        ACL_REVISION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ALL_ACCESS,
-        UNPROTECTED_DACL_SECURITY_INFORMATION,
+        DuplicateTokenEx, SecurityImpersonation, SetKernelObjectSecurity, SetTokenInformation,
+        TokenPrimary, TokenSessionId, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateDirectoryW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -187,6 +494,10 @@ mod win {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
+    use super::data_dir_policy::{
+        bin_entry_kind, data_dir_entry_kind, is_trusted_owner_sid, validate_hardenable_data_dir,
+        EntryKind,
+    };
     use super::quote_win_arg;
     use crate::cua::CuaSettings;
     use crate::platform::{data_dir as user_data_dir, is_elevated, system_data_dir};
@@ -321,206 +632,390 @@ mod win {
     /// Protected DACL for the data directory: Full Access for `SYSTEM` and the
     /// built-in Administrators only, inherited by every file and folder below
     /// it; `P` stops `%ProgramData%`'s inheritable "Users may create files"
-    /// ACEs from reaching it. The owner becomes Administrators, so a standard
-    /// user who pre-created the directory loses the owner's implicit right to
-    /// rewrite the DACL.
+    /// ACEs from reaching it. The owner is Administrators.
     const DATA_DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    /// What a file in the data directory inherits from [`DATA_DIR_SDDL`].
+    /// Written explicitly (instead of letting `SetSecurityInfo` propagate
+    /// inheritance) so no system walk ever follows a link planted below.
+    const DATA_FILE_SDDL: &str = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
+    /// What `bin\` inherits from [`DATA_DIR_SDDL`], passed on to its files.
+    const DATA_SUBDIR_SDDL: &str = "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)";
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
     const WRITE_OWNER: u32 = 0x0008_0000;
 
     /// A security descriptor allocated by
-    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW`, freed with `LocalFree`.
+    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW` or
+    /// `GetSecurityInfo`, freed with `LocalFree`.
     struct LocalSecurityDescriptor(PSECURITY_DESCRIPTOR);
     impl Drop for LocalSecurityDescriptor {
         fn drop(&mut self) {
             if !self.0 .0.is_null() {
                 // SAFETY: The descriptor was allocated with LocalAlloc by
-                // ConvertStringSecurityDescriptorToSecurityDescriptorW and is freed once.
+                // ConvertStringSecurityDescriptorToSecurityDescriptorW or
+                // GetSecurityInfo and is freed once.
                 let _ = unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
             }
         }
     }
 
-    /// Open `path` itself (never a reparse point's target) for changing its
-    /// owner and DACL, and return it with its attributes.
-    fn open_for_acl(path: &Path) -> Result<(std::fs::File, std::fs::Metadata)> {
-        let file = std::fs::OpenOptions::new()
-            .access_mode(READ_CONTROL | WRITE_DAC | WRITE_OWNER)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .with_context(|| format!("open {} to change its permissions", path.display()))?;
-        let meta = file
-            .metadata()
-            .with_context(|| format!("stat {}", path.display()))?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            bail!(
-                "{} is a symbolic link, junction, or other reparse point; refusing to trust it \
-                 (remove it and run --install again)",
-                path.display()
-            );
-        }
-        Ok((file, meta))
-    }
-
-    /// Restrict `dir` (created if missing) to `SYSTEM` and Administrators.
-    ///
-    /// The directory and everything below it get Administrators as owner;
-    /// the directory gets the protected [`DATA_DIR_SDDL`] DACL and every
-    /// entry below it loses its explicit ACEs and inherits that DACL, so no
-    /// file a standard user planted earlier (an `authorized_keys`, a
-    /// `bin\cua-driver.exe`) stays writable by them. Each object is changed
-    /// through a handle opened on the object itself, and the walk refuses
-    /// any symbolic link, junction, or other reparse point instead of
-    /// following it.
-    fn harden_data_dir_acl(dir: &Path) -> Result<()> {
-        if let Ok(meta) = std::fs::symlink_metadata(dir) {
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                bail!(
-                    "{} is a symbolic link, junction, or other reparse point; refusing to use it \
-                     as the data directory",
-                    dir.display()
-                );
-            }
-        }
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        // Refuse a planted link anywhere below before setting the DACL, whose
-        // inheritance propagation walks the existing children.
-        ensure_no_reparse_points(dir)?;
-
-        let sddl_w = to_wide(DATA_DIR_SDDL);
-        let mut raw_sd = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: `sddl_w` is NUL-terminated UTF-16 and `raw_sd` is a live out slot; the
-        // returned descriptor is owned (and LocalFree'd) by `LocalSecurityDescriptor`.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl_w.as_ptr()),
-                SDDL_REVISION_1,
-                &mut raw_sd,
-                None,
-            )
-        }
-        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")?;
-        let sd = LocalSecurityDescriptor(raw_sd);
-
-        let mut owner = PSID::default();
-        let mut owner_defaulted = windows::core::BOOL::default();
-        // SAFETY: `sd.0` is a valid self-relative descriptor; the out pointers are live.
-        unsafe { GetSecurityDescriptorOwner(sd.0, &mut owner, &mut owner_defaulted) }
-            .context("GetSecurityDescriptorOwner failed")?;
-        let mut dacl_present = windows::core::BOOL::default();
-        let mut dacl_defaulted = windows::core::BOOL::default();
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        // SAFETY: `sd.0` is a valid self-relative descriptor; the out pointers are live.
-        unsafe {
-            GetSecurityDescriptorDacl(sd.0, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-        }
-        .context("GetSecurityDescriptorDacl failed")?;
-        if !dacl_present.as_bool() || dacl.is_null() || owner.0.is_null() {
-            bail!("the data directory security descriptor has no owner or DACL");
-        }
-
-        let (root, meta) = open_for_acl(dir)?;
-        if !meta.is_dir() {
-            bail!("{} is not a directory", dir.display());
-        }
-        // SAFETY: `root` is an open handle with WRITE_DAC | WRITE_OWNER; `owner` and `dacl`
-        // point into `sd`, which outlives the call. Setting the DACL propagates its
-        // inheritable ACEs to the existing children.
-        unsafe {
-            SetSecurityInfo(
-                HANDLE(root.as_raw_handle()),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                Some(owner),
-                None,
-                Some(dacl.cast_const()),
-                None,
-            )
-        }
-        .ok()
-        .with_context(|| format!("SetSecurityInfo({}) failed", dir.display()))?;
-        drop(root);
-
-        // An empty explicit DACL: with UNPROTECTED_DACL_SECURITY_INFORMATION each
-        // child keeps only the ACEs it inherits from the directory above.
-        // `InitializeAcl` needs a DWORD-aligned buffer.
-        let mut empty_acl = [0u32; 2];
-        let empty_acl_ptr = empty_acl.as_mut_ptr().cast::<ACL>();
-        // SAFETY: `empty_acl` is 8 bytes (`size_of::<ACL>()`), DWORD-aligned, and writable.
-        unsafe {
-            InitializeAcl(
-                empty_acl_ptr,
-                std::mem::size_of::<ACL>() as u32,
-                ACL_REVISION,
-            )
-        }
-        .context("InitializeAcl failed")?;
-        reset_children_acl(dir, owner, empty_acl_ptr.cast_const())
-    }
-
-    /// Fail if any entry below `dir` is a symbolic link, junction, or other
-    /// reparse point; never descends into one.
-    fn ensure_no_reparse_points(dir: &Path) -> Result<()> {
-        let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
-        for entry in entries {
-            let path = entry
-                .with_context(|| format!("list {}", dir.display()))?
-                .path();
-            let meta = std::fs::symlink_metadata(&path)
-                .with_context(|| format!("stat {}", path.display()))?;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                bail!(
-                    "{} is a symbolic link, junction, or other reparse point; refusing to trust \
-                     the data directory (remove it and run --install again)",
-                    path.display()
-                );
-            }
-            if meta.is_dir() {
-                ensure_no_reparse_points(&path)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Give every entry below `dir` the owner `owner` and only inherited ACEs,
-    /// depth first, without following reparse points.
-    fn reset_children_acl(dir: &Path, owner: PSID, empty_acl: *const ACL) -> Result<()> {
-        let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
-        for entry in entries {
-            let path = entry
-                .with_context(|| format!("list {}", dir.display()))?
-                .path();
-            let (file, meta) = open_for_acl(&path)?;
-            // SAFETY: `file` is an open handle with WRITE_DAC | WRITE_OWNER; `owner` points
-            // into the caller's live security descriptor and `empty_acl` to its live,
-            // initialized empty ACL.
+    impl LocalSecurityDescriptor {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let sddl_w = to_wide(sddl);
+            let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: `sddl_w` is NUL-terminated UTF-16 and `raw_sd` is a live out slot;
+            // the returned descriptor is owned (and LocalFree'd) by the returned value.
             unsafe {
-                SetSecurityInfo(
-                    HANDLE(file.as_raw_handle()),
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION
-                        | DACL_SECURITY_INFORMATION
-                        | UNPROTECTED_DACL_SECURITY_INFORMATION,
-                    Some(owner),
-                    None,
-                    Some(empty_acl),
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl_w.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut raw_sd,
                     None,
                 )
             }
-            .ok()
-            .with_context(|| format!("SetSecurityInfo({}) failed", path.display()))?;
+            .with_context(|| {
+                format!("ConvertStringSecurityDescriptorToSecurityDescriptorW({sddl}) failed")
+            })?;
+            Ok(Self(raw_sd))
+        }
+    }
+
+    /// The descriptors given to the data directory, its files, and `bin\`.
+    struct DataDirDescriptors {
+        root: LocalSecurityDescriptor,
+        file: LocalSecurityDescriptor,
+        subdir: LocalSecurityDescriptor,
+    }
+
+    impl DataDirDescriptors {
+        fn new() -> Result<Self> {
+            Ok(Self {
+                root: LocalSecurityDescriptor::from_sddl(DATA_DIR_SDDL)?,
+                file: LocalSecurityDescriptor::from_sddl(DATA_FILE_SDDL)?,
+                subdir: LocalSecurityDescriptor::from_sddl(DATA_SUBDIR_SDDL)?,
+            })
+        }
+    }
+
+    /// What hardening the data directory did.
+    enum Hardened {
+        /// The directory did not exist and was created protected.
+        Created,
+        /// The directory and everything in it were trusted and are now protected.
+        Secured,
+        /// The directory was not trusted: it was moved to `moved_to` and a
+        /// new, empty, protected one was created in its place.
+        Quarantined { moved_to: PathBuf, reason: String },
+    }
+
+    impl Hardened {
+        /// A warning for the logs when the directory was quarantined.
+        fn warning(&self, dir: &Path) -> Option<String> {
+            let Self::Quarantined { moved_to, reason } = self else {
+                return None;
+            };
+            Some(format!(
+                "the existing data directory {} was not safe to use ({reason}); moved it to {} \
+                 and created a new, empty one. Nothing from the old folder is used: add the SSH \
+                 keys again with --add-key from an Administrator terminal, and run --install-cua \
+                 again for computer use. A new SSH host key is generated, so clients will report \
+                 a changed host key.",
+                dir.display(),
+                moved_to.display()
+            ))
+        }
+    }
+
+    /// Open `path` itself, never a link's target, for reading its owner and
+    /// attributes and replacing its owner and DACL.
+    fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
+    /// The owner of the object behind `file`, as a string SID (`S-1-5-18`).
+    fn owner_sid(file: &std::fs::File, path: &Path) -> Result<String> {
+        let mut owner = PSID::default();
+        let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `file` is an open handle with READ_CONTROL; the out pointers are live.
+        // `owner` points into the returned descriptor, which `_sd` frees after its last use.
+        let err = unsafe {
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(std::ptr::from_mut(&mut owner)),
+                None,
+                None,
+                None,
+                Some(std::ptr::from_mut(&mut raw_sd)),
+            )
+        };
+        let _sd = LocalSecurityDescriptor(raw_sd);
+        err.ok()
+            .with_context(|| format!("GetSecurityInfo({}) failed", path.display()))?;
+        if owner.0.is_null() {
+            bail!("{} has no owner", path.display());
+        }
+        let mut text = PWSTR::null();
+        // SAFETY: `owner` is a valid SID inside `_sd`; `text` is a live out slot whose
+        // LocalAlloc'd string is freed below.
+        unsafe { ConvertSidToStringSidW(owner, &mut text) }
+            .with_context(|| format!("ConvertSidToStringSidW({}) failed", path.display()))?;
+        // SAFETY: On success `text` is a NUL-terminated UTF-16 string.
+        let sid = unsafe { text.to_string() };
+        // SAFETY: `text` was allocated with LocalAlloc by ConvertSidToStringSidW and is
+        // freed exactly once.
+        let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+        sid.with_context(|| format!("the owner SID of {} is not valid UTF-16", path.display()))
+    }
+
+    /// Replace the owner and DACL of the object behind `file` with those of
+    /// `sd`. `SetKernelObjectSecurity` changes only this object, so nothing
+    /// walks (or follows a link among) the entries below it.
+    fn set_security(file: &std::fs::File, sd: &LocalSecurityDescriptor, path: &Path) -> Result<()> {
+        // SAFETY: `file` is an open handle with WRITE_DAC | WRITE_OWNER and `sd.0` is a
+        // valid self-relative descriptor that outlives the call.
+        unsafe {
+            SetKernelObjectSecurity(
+                HANDLE(file.as_raw_handle()),
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                sd.0,
+            )
+        }
+        .with_context(|| format!("SetKernelObjectSecurity({}) failed", path.display()))
+    }
+
+    /// An object opened by [`open_trusted`].
+    enum Opened {
+        /// Of the expected type, no link, one hard link, and a trusted owner.
+        Trusted(std::fs::File),
+        /// It no longer exists.
+        Gone,
+        /// It must not be trusted, for the reason given.
+        Untrusted(String),
+    }
+
+    /// Open `path` through a no-follow handle and check that it is a
+    /// directory (`want_dir`) or a regular file with a single hard link, not
+    /// a symbolic link, junction, or other reparse point, and owned by
+    /// `SYSTEM`, Administrators, or `TrustedInstaller`.
+    fn open_trusted(path: &Path, want_dir: bool) -> Result<Opened> {
+        let file = match open_no_follow(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Opened::Gone),
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) => {
+                return Ok(Opened::Untrusted(format!(
+                    "{} denies Administrators access to its permissions",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("open {} to check its owner", path.display()))
+            }
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` is an open handle with FILE_READ_ATTRIBUTES and `info` is writable.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .with_context(|| format!("GetFileInformationByHandle({}) failed", path.display()))?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(Opened::Untrusted(format!(
+                "{} is a symbolic link, junction, or other reparse point",
+                path.display()
+            )));
+        }
+        let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if is_dir != want_dir {
+            return Ok(Opened::Untrusted(format!(
+                "{} is not a {}",
+                path.display(),
+                if want_dir {
+                    "directory"
+                } else {
+                    "regular file"
+                }
+            )));
+        }
+        if !is_dir && info.nNumberOfLinks > 1 {
+            return Ok(Opened::Untrusted(format!(
+                "{} has {} hard links",
+                path.display(),
+                info.nNumberOfLinks
+            )));
+        }
+        let owner = owner_sid(&file, path)?;
+        if !is_trusted_owner_sid(&owner) {
+            return Ok(Opened::Untrusted(format!(
+                "{} is owned by {owner}, not SYSTEM, Administrators, or TrustedInstaller",
+                path.display()
+            )));
+        }
+        Ok(Opened::Trusted(file))
+    }
+
+    /// Create `dir` (which must not exist) already carrying `sd`, so it is
+    /// never reachable by a standard user, not even for a moment. Missing
+    /// parents are created normally.
+    fn create_protected_dir(dir: &Path, sd: &LocalSecurityDescriptor) -> Result<()> {
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        let path_w: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0 .0,
+            bInheritHandle: windows::core::BOOL(0),
+        };
+        // SAFETY: `path_w` is NUL-terminated UTF-16; `sa` and the descriptor it points
+        // to outlive the call.
+        unsafe { CreateDirectoryW(PCWSTR(path_w.as_ptr()), Some(std::ptr::from_ref(&sa))) }
+            .with_context(|| {
+                format!(
+                    "create {} for SYSTEM and Administrators only (it must not exist yet)",
+                    dir.display()
+                )
+            })
+    }
+
+    /// Check every entry of `dir` against the allowlist and [`open_trusted`],
+    /// and give each the inherited owner and DACL, depth first into `bin\`.
+    /// Returns why the directory is untrusted, if it is.
+    fn secure_entries(
+        dir: &Path,
+        in_bin: bool,
+        sds: &DataDirDescriptors,
+    ) -> Result<Option<String>> {
+        let entries = std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let kind = name.to_str().and_then(|name| {
+                if in_bin {
+                    bin_entry_kind(name)
+                } else {
+                    data_dir_entry_kind(name)
+                }
+            });
+            let want_dir = match kind {
+                Some(EntryKind::Dir) => true,
+                Some(EntryKind::File) => false,
+                None => {
+                    return Ok(Some(format!(
+                        "{} appeared, and gliff-win never creates it",
+                        path.display()
+                    )))
+                }
+            };
+            let file = match open_trusted(&path, want_dir)? {
+                Opened::Trusted(f) => f,
+                // A temp file of an atomic write that finished meanwhile.
+                Opened::Gone => continue,
+                Opened::Untrusted(why) => return Ok(Some(why)),
+            };
+            set_security(&file, if want_dir { &sds.subdir } else { &sds.file }, &path)?;
             drop(file);
-            if meta.is_dir() {
-                reset_children_acl(&path, owner, empty_acl)?;
+            if want_dir {
+                if let Some(why) = secure_entries(&path, true, sds)? {
+                    return Ok(Some(why));
+                }
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Protect an existing, trusted data directory and the allowlisted
+    /// entries in it. Returns why it is untrusted instead, if it is.
+    fn secure_existing_data_dir(dir: &Path, sds: &DataDirDescriptors) -> Result<Option<String>> {
+        let root = match open_trusted(dir, true)? {
+            Opened::Trusted(f) => f,
+            Opened::Gone => bail!("{} disappeared while it was being secured", dir.display()),
+            Opened::Untrusted(why) => return Ok(Some(why)),
+        };
+        // Lock the directory first, so no standard user can add an entry while
+        // the ones already in it are checked.
+        set_security(&root, &sds.root, dir)?;
+        drop(root);
+        secure_entries(dir, false, sds)
+    }
+
+    /// Move the untrusted `dir` aside (`<name>.untrusted-<pid>-<unix secs>`
+    /// next to it) and create a new, protected, empty one in its place.
+    fn quarantine_data_dir(dir: &Path, sd: &LocalSecurityDescriptor) -> Result<PathBuf> {
+        let parent = dir
+            .parent()
+            .with_context(|| format!("{} has no parent directory", dir.display()))?;
+        let name = dir
+            .file_name()
+            .with_context(|| format!("{} has no name", dir.display()))?;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let moved_to = parent.join(format!(
+            "{}.untrusted-{}-{secs}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        // Renames the link itself when `dir` is a symbolic link or junction.
+        std::fs::rename(dir, &moved_to).with_context(|| {
+            format!(
+                "move the untrusted {} aside to {} (stop the GliffWin service and anything \
+                 else using it, then run --install again)",
+                dir.display(),
+                moved_to.display()
+            )
+        })?;
+        create_protected_dir(dir, sd)?;
+        Ok(moved_to)
+    }
+
+    /// Make `dir` the service's data directory, reachable only by `SYSTEM`
+    /// and Administrators. The service runs as `SYSTEM` and trusts the SSH
+    /// keys, `cua.json`, and `bin\cua-driver.exe` it finds there, so:
+    ///
+    /// - `dir` must be a dedicated directory holding only what gliff-win
+    ///   creates ([`validate_hardenable_data_dir`]);
+    /// - a missing `dir` is created already protected (`CreateDirectoryW`
+    ///   with [`DATA_DIR_SDDL`]), with no window in which a standard user
+    ///   could open it;
+    /// - an existing `dir` is used only when it and every entry in it are
+    ///   owned by `SYSTEM`, Administrators, or `TrustedInstaller`, with no
+    ///   reparse point and no hard-linked file. Then the directory and those
+    ///   entries (only those) get the protected owner and DACL, each through
+    ///   a no-follow handle on the object itself;
+    /// - otherwise its contents may have been planted, so it is moved aside
+    ///   and replaced by a new, empty, protected directory.
+    fn harden_data_dir_acl(dir: &Path) -> Result<Hardened> {
+        validate_hardenable_data_dir(dir)?;
+        let sds = DataDirDescriptors::new()?;
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                create_protected_dir(dir, &sds.root)?;
+                return Ok(Hardened::Created);
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", dir.display())),
+            Ok(_) => {}
+        }
+        match secure_existing_data_dir(dir, &sds)? {
+            None => Ok(Hardened::Secured),
+            Some(reason) => {
+                let moved_to = quarantine_data_dir(dir, &sds.root)?;
+                Ok(Hardened::Quarantined { moved_to, reason })
+            }
+        }
     }
 
     /// Copy existing SSH host key & authorized_keys from the installing user's
@@ -661,6 +1156,11 @@ mod win {
         cua: &CuaSettings,
     ) -> Result<()> {
         if !is_elevated() {
+            // Refuse an unsafe --data-dir before the UAC prompt; the elevated
+            // process checks again against its own profile.
+            if let Some(d) = data_dir {
+                validate_hardenable_data_dir(d)?;
+            }
             let mut args = format!("--install --ssh {}", quote_win_arg(ssh_addr));
             if let Some(d) = data_dir {
                 args.push_str(" --data-dir ");
@@ -682,12 +1182,16 @@ mod win {
         // Lock the data directory down before anything (even the install log)
         // is written into it: the service runs as SYSTEM and trusts the SSH
         // keys, `cua.json`, and `bin\cua-driver.exe` it finds there.
-        harden_data_dir_acl(&data_dir).with_context(|| {
+        let hardened = harden_data_dir_acl(&data_dir).with_context(|| {
             format!(
                 "securing {} (Administrators and SYSTEM only)",
                 data_dir.display()
             )
         })?;
+        if let Some(warning) = hardened.warning(&data_dir) {
+            eprintln!("warning: {warning}");
+            append_install_log(&data_dir, &format!("warning: {warning}"));
+        }
         append_install_log(
             &data_dir,
             &format!(
@@ -1121,17 +1625,23 @@ mod win {
             set_status(SERVICE_STOPPED, 1);
             return;
         };
-        // Re-apply the SYSTEM + Administrators-only DACL on every start, before
-        // the worker reads keys or launches cua-driver from the data directory.
+        // Re-check and re-apply the SYSTEM + Administrators-only DACL on every
+        // start, before the worker reads keys or launches cua-driver from the
+        // data directory; an untrusted directory is quarantined and replaced.
         // A failure is logged rather than fatal so remote access stays up; the
         // install already refused an unsafe directory.
-        let harden_err = harden_data_dir_acl(&cfg.data_dir).err();
+        let hardened = harden_data_dir_acl(&cfg.data_dir);
         set_status(SERVICE_RUNNING, NO_ERROR.0);
-        if let Some(e) = harden_err {
-            append_service_log(
+        match hardened {
+            Ok(h) => {
+                if let Some(warning) = h.warning(&cfg.data_dir) {
+                    append_service_log(&cfg.data_dir, &format!("warning: {warning}"));
+                }
+            }
+            Err(e) => append_service_log(
                 &cfg.data_dir,
                 &format!("warning: securing the data directory failed: {e:#}"),
-            );
+            ),
         }
 
         supervise_console_worker(cfg, stop_h, sess_h);
@@ -1559,7 +2069,250 @@ mod win {
 
 #[cfg(test)]
 mod tests {
+    use super::data_dir_policy::{
+        bin_entry_kind, data_dir_entry_kind, is_trusted_owner_sid, validate_data_dir_entries,
+        validate_data_dir_location, validate_hardenable_data_dir, EntryKind, NormPath,
+        ProtectedRoots,
+    };
     use super::*;
+
+    /// Roots as a Windows host with user `bob` reports them.
+    fn windows_roots() -> ProtectedRoots {
+        let p = |s: &str| NormPath::parse(s).unwrap();
+        ProtectedRoots {
+            exact_or_above: vec![
+                ("%ProgramData%".into(), p(r"C:\ProgramData")),
+                ("%SystemRoot%".into(), p(r"C:\Windows")),
+                ("%USERPROFILE%".into(), p(r"C:\Users\bob")),
+                ("%LOCALAPPDATA%".into(), p(r"C:\Users\bob\AppData\Local")),
+                ("%ProgramFiles%".into(), p(r"C:\Program Files")),
+                (r"%SystemDrive%\Users".into(), p(r"C:\Users")),
+            ],
+            at_or_below: vec![("%SystemRoot%".into(), p(r"C:\Windows"))],
+        }
+    }
+
+    #[test]
+    fn data_dir_location_refuses_roots_and_system_dirs() {
+        let roots = windows_roots();
+        for bad in [
+            r"C:\",
+            "c:/",
+            r"D:\",
+            r"\\?\C:\",
+            r"\\server\share",
+            r"\\server\share\",
+            r"C:\ProgramData",
+            r"C:\ProgramData\",
+            r"c:\programdata",
+            r"C:\PROGRAMDATA.",
+            r"C:\ProgramData. .",
+            r"\\?\C:\ProgramData",
+            r"C:\Users",
+            r"C:\Users\bob",
+            r"C:\Users\bob\AppData",
+            r"C:\Users\bob\AppData\Local",
+            r"C:\Windows",
+            r"C:\Windows\System32\gliff-win",
+            r"C:\Program Files",
+            // Relative, drive-relative, device, and dot-dot paths.
+            "gliff-win",
+            r"C:gliff-win",
+            r"..\gliff-win",
+            r"C:\ProgramData\..\Windows",
+            r"C:\ProgramData\.\gliff-win",
+            r"\\.\C:\gliff-win",
+        ] {
+            assert!(
+                validate_data_dir_location(Path::new(bad), &roots).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        for good in [
+            r"C:\ProgramData\gliff-win",
+            r"c:/programdata/gliff-win/",
+            r"\\?\C:\ProgramData\gliff-win",
+            r"D:\gliff",
+            r"C:\Users\bob\AppData\Local\gliff-win",
+            r"\\server\share\gliff-win",
+        ] {
+            validate_data_dir_location(Path::new(good), &roots)
+                .unwrap_or_else(|e| panic!("{good} must be accepted: {e:#}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_dir_location_refuses_unix_root_and_home() {
+        let roots = ProtectedRoots {
+            exact_or_above: vec![("%HOME%".into(), NormPath::parse("/home/bob").unwrap())],
+            at_or_below: Vec::new(),
+        };
+        for bad in [
+            "/",
+            "//",
+            "/home",
+            "/home/bob",
+            "/home/bob/",
+            "relative/dir",
+        ] {
+            assert!(
+                validate_data_dir_location(Path::new(bad), &roots).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        validate_data_dir_location(Path::new("/var/lib/gliff-win"), &roots).unwrap();
+        validate_data_dir_location(Path::new("/home/bob/gliff-win"), &roots).unwrap();
+        // The real environment refuses `/` too.
+        assert!(validate_hardenable_data_dir(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn data_dir_entries_are_classified_by_allowlist() {
+        for name in [
+            "authorized_keys",
+            "ssh_host_ed25519_key",
+            "cua.json",
+            ".cua-endpoint",
+            "install.log",
+            "service.log",
+            "gliff-win.log",
+            ".cua.json.tmp-1234-0",
+            ".cua-endpoint.tmp-1234-7",
+            "AUTHORIZED_KEYS",
+        ] {
+            assert_eq!(data_dir_entry_kind(name), Some(EntryKind::File), "{name}");
+        }
+        assert_eq!(data_dir_entry_kind("bin"), Some(EntryKind::Dir));
+        for name in [
+            "notes.txt",
+            "authorized_keys2",
+            "ssh_host_ed25519_key.pub",
+            "cua.sock",
+            "desktop.ini",
+            "gliff-win.exe",
+            "logs",
+            "",
+        ] {
+            assert_eq!(data_dir_entry_kind(name), None, "{name}");
+        }
+        for name in [
+            "cua-driver.exe",
+            "cua-driver-uia.exe",
+            "cua-driver.sha256",
+            ".cua-driver.exe.tmp-99-1",
+        ] {
+            assert_eq!(bin_entry_kind(name), Some(EntryKind::File), "{name}");
+        }
+        for name in ["evil.dll", "version.dll", "bin", "driver.exe", ""] {
+            assert_eq!(bin_entry_kind(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn trusted_owner_sids_are_system_admins_and_trusted_installer() {
+        assert!(is_trusted_owner_sid("S-1-5-18"));
+        assert!(is_trusted_owner_sid("S-1-5-32-544"));
+        assert!(is_trusted_owner_sid(
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+        ));
+        for sid in [
+            "S-1-5-32-545",
+            "S-1-5-11",
+            "S-1-1-0",
+            "S-1-5-21-1004336348-1177238915-682003330-1001",
+            "S-1-5-19",
+            "S-1-5-20",
+            "",
+        ] {
+            assert!(!is_trusted_owner_sid(sid), "{sid}");
+        }
+    }
+
+    #[test]
+    fn data_dir_entries_accept_only_gliff_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gliff-win");
+
+        // A missing directory is created later, protected from the start.
+        validate_data_dir_entries(&dir).unwrap();
+
+        std::fs::create_dir(&dir).unwrap();
+        validate_data_dir_entries(&dir).unwrap();
+        for name in [
+            "authorized_keys",
+            "ssh_host_ed25519_key",
+            "cua.json",
+            ".cua-endpoint",
+            "install.log",
+            "gliff-win.log",
+            ".cua.json.tmp-1-0",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(dir.join("bin")).unwrap();
+        for name in ["cua-driver.exe", "cua-driver-uia.exe", "cua-driver.sha256"] {
+            std::fs::write(dir.join("bin").join(name), b"x").unwrap();
+        }
+        validate_data_dir_entries(&dir).unwrap();
+        // A dedicated directory under the temp dir passes the location rules too.
+        validate_hardenable_data_dir(&dir).unwrap();
+
+        // An unknown file at the top is refused and named in the error.
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let err = format!("{:#}", validate_data_dir_entries(&dir).unwrap_err());
+        assert!(err.contains("notes.txt"), "{err}");
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+
+        // So is an unknown file or a subdirectory in bin.
+        std::fs::write(dir.join("bin").join("version.dll"), b"x").unwrap();
+        assert!(validate_data_dir_entries(&dir).is_err());
+        std::fs::remove_file(dir.join("bin").join("version.dll")).unwrap();
+        std::fs::create_dir(dir.join("bin").join("cua-nested")).unwrap();
+        assert!(validate_data_dir_entries(&dir).is_err());
+        std::fs::remove_dir(dir.join("bin").join("cua-nested")).unwrap();
+
+        // A known name of the wrong type is refused.
+        std::fs::remove_file(dir.join("cua.json")).unwrap();
+        std::fs::create_dir(dir.join("cua.json")).unwrap();
+        assert!(validate_data_dir_entries(&dir).is_err());
+        std::fs::remove_dir(dir.join("cua.json")).unwrap();
+        validate_data_dir_entries(&dir).unwrap();
+
+        // A data directory that is a regular file is refused.
+        let file = tmp.path().join("plain-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_data_dir_entries(&file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_dir_links_are_left_to_the_quarantine() {
+        // Every link points inside the temp dir, never at a real host path.
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("unrelated.txt"), b"x").unwrap();
+
+        // A data directory that is a link is not listed through the link;
+        // the hardening quarantines it after checking it with no-follow handles.
+        let link_dir = tmp.path().join("linked-gliff-win");
+        std::os::unix::fs::symlink(&target, &link_dir).unwrap();
+        validate_data_dir_entries(&link_dir).unwrap();
+
+        // A link under an allowed name passes the name check (and is then
+        // quarantined); one under an unknown name is refused outright.
+        let dir = tmp.path().join("gliff-win");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(target.join("unrelated.txt"), dir.join("cua.json")).unwrap();
+        validate_data_dir_entries(&dir).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("elsewhere")).unwrap();
+        assert!(validate_data_dir_entries(&dir).is_err());
+        // `bin` as a link is never descended into.
+        std::fs::remove_file(dir.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("bin")).unwrap();
+        validate_data_dir_entries(&dir).unwrap();
+    }
 
     #[test]
     fn quote_win_arg_survives_backslashes_and_quotes() {

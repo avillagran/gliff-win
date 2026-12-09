@@ -114,7 +114,7 @@ The driver has two permission modes:
 | **Background (Standard)** | `standard` (default) | Routine automation runs without prompts; `cua-driver` still asks before the actions it treats as sensitive. |
 | **Full Control (Unrestricted)** | `unrestricted` | `cua-driver` runs with every approval bypassed, so a prompt injection (such as text on a web page the agent reads) can make the agent do anything. Only use it on a machine you are willing to hand over completely. |
 
-Security model: the `GliffWin` service runs as `NT AUTHORITY\SYSTEM` and launches the server elevated inside the interactive console session (Session 1+), so an agent session acts with full `SYSTEM` rights on the desktop, including UAC prompts and the lock screen. To keep that safe, `--install` (and every service start) locks `C:\ProgramData\gliff-win` down to a protected ACL that grants access only to `SYSTEM` and Administrators, so standard users cannot read the SSH host key or plant `authorized_keys`, `cua.json`, or a `bin\cua-driver.exe`. The service only starts `cua-driver.exe` from that directory or from next to `gliff-win.exe`, never from `PATH`, and the server and every driver process it starts run in a Job Object that kills them when the service stops. Changing CUA settings therefore needs an Administrator terminal.
+Security model: the `GliffWin` service runs as `NT AUTHORITY\SYSTEM` and launches the server elevated inside the interactive console session (Session 1+), so an agent session acts with full `SYSTEM` rights on the desktop, including UAC prompts and the lock screen. To keep that safe, `--install` (and every service start) locks `C:\ProgramData\gliff-win` down to a protected ACL that grants access only to `SYSTEM` and Administrators, so standard users cannot read the SSH host key or plant `authorized_keys`, `cua.json`, or a `bin\cua-driver.exe`. A missing data directory is created with that ACL already in place. An existing one is kept only if it and everything in it are owned by `SYSTEM`, Administrators, or `TrustedInstaller`, with no symbolic links, junctions, or hard-linked files; otherwise its contents may have been planted, so it is renamed to `gliff-win.untrusted-<pid>-<time>` and replaced by a new, empty directory (add your SSH keys again and re-run `--install-cua`; clients will see a new host key). The service only starts `cua-driver.exe` from that directory or from next to `gliff-win.exe`, never from `PATH`, and the server and every driver process it starts run in a Job Object that kills them when the service stops. Changing CUA settings therefore needs an Administrator terminal.
 
 Install `gliff-win` with the verified driver pre-installed in one step (one UAC prompt):
 
@@ -132,9 +132,9 @@ Or with the install script, which waits for the elevated installer and reports f
 # Environment equivalents: GLIFF_DISABLE_CUA=1, GLIFF_CUA_PERMISSION_MODE (or GLIFF_CUA_MODE), GLIFF_SHA256
 ```
 
-`--install-cua` downloads the official `cua-driver.exe`, verifies its SHA-256 against the release checksums, and installs it to `C:\ProgramData\gliff-win\bin\cua-driver.exe`. `--cua-permission-mode standard|unrestricted` picks the mode from the table above (**Background (Standard)** by default); the next agent session starts the driver in the new mode.
+`--install-cua` downloads the official `cua-driver.exe`, verifies its SHA-256 against a hash compiled into `gliff-win.exe` for the pinned driver release, and installs it to `C:\ProgramData\gliff-win\bin\cua-driver.exe` together with a `bin\cua-driver.sha256` manifest. The service checks the driver against that manifest before every start and refuses to run a binary that does not match. `--cua-permission-mode standard|unrestricted` picks the mode from the table above (**Background (Standard)** by default); a driver keeps its mode until it stops, so changing the mode cuts the running agent sessions and the next session starts the driver in the new mode.
 
-Toggle it later from an Administrator terminal. The running service picks up the change on the next agent request, with no restart:
+Toggle it later from an Administrator terminal, with no service restart. Every running agent session re-reads `cua.json` once a second, so `--disable-cua` or a permission mode change ends live sessions within about a second, even though it runs in a separate process from the service. The service records its driver's pipe in `C:\ProgramData\gliff-win\.cua-endpoint`, which `--disable-cua` uses to stop that driver right away:
 
 ```powershell
 & "C:\Program Files\gliff-win\gliff-win.exe" --allow-cua
@@ -179,7 +179,7 @@ Why this works on Windows: the `GliffWin` service runs `gliff-win.exe` inside th
 | `--low-bandwidth` | Single-stream 4:2:0 instead of dual-stream 4:4:4. |
 | `--full-chroma` | Keep dual-stream 4:4:4 on the CPU fallback pipeline too. |
 | `--bitrate <bps>` | Override maximum target bitrate in bits per second. |
-| `--data-dir <path>` | Override directory for `ssh_host_ed25519_key`, `authorized_keys`, and the CUA files (`cua.json`, `bin\cua-driver.exe`). |
+| `--data-dir <path>` | Override directory for `ssh_host_ed25519_key`, `authorized_keys`, and the CUA files (`cua.json`, `bin\cua-driver.exe`). With `--install` it must be a dedicated directory (such as the default `%ProgramData%\gliff-win`): drive roots, system and profile folders, and folders holding files gliff-win does not create are refused. |
 | `--log-file <path>` | Write server logs to a file instead of `stderr`. |
 | `--stdio` | Serve one session over `stdin`/`stdout` (for external OpenSSH Server). |
 | `--listen 127.0.0.1:9000` | Unauthenticated raw TCP dev mode (`--allow-remote` required for non-loopback). |
