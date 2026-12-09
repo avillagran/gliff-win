@@ -622,6 +622,57 @@ impl Handler for ClientHandler {
 
         let trimmed = cmdline.trim();
 
+        // Listen-only audio streaming (`gliff-server --audio`): capture Windows'
+        // default render endpoint via WASAPI loopback without muting speakers.
+        if is_audio_command(trimmed) {
+            session.channel_success(channel_id)?;
+            let handle = session.handle();
+            let stream = channel.into_stream();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                let (mut rd, mut wr) = tokio::io::split(stream);
+                let mut loopback = crate::audio::start_loopback();
+                let mut sink = [0u8; 64];
+                let mut exit_code = 0u32;
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        read = rd.read(&mut sink) => {
+                            if matches!(read, Ok(0) | Err(_)) {
+                                break;
+                            }
+                        }
+                        item = loopback.rx.recv() => {
+                            match item {
+                                Some(Ok(pcm)) => {
+                                    if wr.write_all(&pcm).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Err(err)) => {
+                                    tracing::warn!(%err, "audio loopback failed");
+                                    let _ = handle
+                                        .extended_data(channel_id, 1, format!("gliff-win: {err}\n"))
+                                        .await;
+                                    exit_code = 1;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+                drop(loopback);
+                let _ = wr.shutdown().await;
+                let _ = handle.exit_status_request(channel_id, exit_code).await;
+                let _ = handle.eof(channel_id).await;
+                let _ = handle.close(channel_id).await;
+            });
+            return Ok(());
+        }
+
         // Computer-use agent commands (`gliff mcp winpc` and friends) never
         // touch the video pipeline.
         if let Some(cua_cmd) = gliff_cua::parse_exec_command(trimmed) {
@@ -838,6 +889,29 @@ pub fn parse_user_output(user: &str) -> Option<String> {
     Some(idx.to_string())
 }
 
+/// Whether `cmdline` asks for listen-only desktop audio (`gliff-server --audio`).
+fn is_audio_command(cmdline: &str) -> bool {
+    let trimmed = cmdline.trim();
+    if trimmed.contains([';', '|', '&', '`', '$', '\n', '\r']) {
+        return false;
+    }
+    if trimmed == "--audio" {
+        return true;
+    }
+    let Some(prog) = trimmed.strip_suffix("--audio").map(str::trim) else {
+        return false;
+    };
+    let prog = prog.trim_matches('"').trim_matches('\'');
+    if prog.is_empty() {
+        return false;
+    }
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "gliff-server" | "gliff-server.exe" | "gliff-win" | "gliff-win.exe"
+    )
+}
+
 /// Whether `cmdline` tries to be a CUA command but is not a valid one, so it
 /// must be refused instead of falling through to the video pipeline.
 fn is_malformed_cua_command(cmdline: &str) -> bool {
@@ -848,6 +922,20 @@ fn is_malformed_cua_command(cmdline: &str) -> bool {
 mod tests {
     use super::*;
     use gliff_sw::VideoMode;
+
+    #[test]
+    fn recognizes_audio_exec_commands_only() {
+        assert!(is_audio_command("--audio"));
+        assert!(is_audio_command("gliff-server --audio"));
+        assert!(is_audio_command("gliff-win.exe --audio"));
+        assert!(is_audio_command(
+            "C:\\Program Files\\gliff-win\\gliff-win.exe --audio"
+        ));
+        assert!(!is_audio_command("gliff-server --stdio"));
+        assert!(!is_audio_command("gliff-server --audio --extra"));
+        assert!(!is_audio_command("gliff-server --audio; calc.exe"));
+        assert!(!is_audio_command("other-bin --audio"));
+    }
 
     #[test]
     fn malformed_cua_commands_never_fall_through_to_video() {

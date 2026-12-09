@@ -3,6 +3,7 @@
 //! fallback via OpenH264, and an embedded SSH server requiring zero WSL or
 //! Windows OpenSSH setup).
 
+mod audio;
 mod capture;
 mod clipboard;
 mod cua;
