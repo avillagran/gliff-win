@@ -1,6 +1,6 @@
 [package]
 name = "gliff-win"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2021"
 license = "MIT"
 description = "Native Windows server implementing the Gliff remote desktop protocol (4:4:4 GPU + CPU fallback + embedded SSH)"
@@ -29,18 +29,19 @@ tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "sync", "
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # Embedded SSH server (pure Rust + ring, no OpenSSL / no WSL / no Windows OpenSSH required)
 russh = { version = "0.63", default-features = false, features = ["ring", "rsa"] }
 rand = "0.10"
 
 [dev-dependencies]
-serde = "1"
-serde_json = "1"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -70,6 +71,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # Required by the `#[implement(IMFAsyncCallback)]` macro in `src/gpu.rs`.

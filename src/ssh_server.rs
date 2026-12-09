@@ -622,42 +622,72 @@ impl Handler for ClientHandler {
 
         let trimmed = cmdline.trim();
 
-        // Listen-only audio streaming (`gliff-server --audio`): capture Windows'
-        // default render endpoint via WASAPI loopback without muting speakers.
-        if is_audio_command(trimmed) {
+        // Listen-only audio commands (`gliff-server --audio-devices` and
+        // `gliff-server --audio [--audio-device ID]`): list active Windows
+        // outputs or capture one via WASAPI loopback without muting speakers.
+        if let Some(audio_cmd) = parse_audio_command(trimmed) {
             session.channel_success(channel_id)?;
             let handle = session.handle();
-            let stream = channel.into_stream();
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
+            match audio_cmd {
+                AudioCommand::ListDevices => {
+                    drop(channel);
+                    tokio::spawn(async move {
+                        let listed = tokio::task::spawn_blocking(crate::audio::list_output_devices)
+                            .await
+                            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+                        let exit_code = match listed {
+                            Ok(devices) => {
+                                let json =
+                                    serde_json::to_string(&devices).unwrap_or_else(|_| "[]".into());
+                                let _ = handle.data(channel_id, format!("{json}\n")).await;
+                                0
+                            }
+                            Err(err) => {
+                                let _ = handle
+                                    .extended_data(channel_id, 1, format!("gliff-win: {err:#}\n"))
+                                    .await;
+                                1
+                            }
+                        };
+                        let _ = handle.exit_status_request(channel_id, exit_code).await;
+                        let _ = handle.eof(channel_id).await;
+                        let _ = handle.close(channel_id).await;
+                    });
+                }
+                AudioCommand::Stream { device } => {
+                    let stream = channel.into_stream();
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncWriteExt;
 
-                let mut wr = stream;
-                let mut loopback = crate::audio::start_loopback();
-                let mut exit_code = 0u32;
+                        let mut wr = stream;
+                        let mut loopback = crate::audio::start_loopback(device);
+                        let mut exit_code = 0u32;
 
-                while let Some(item) = loopback.rx.recv().await {
-                    match item {
-                        Ok(pcm) => {
-                            if wr.write_all(&pcm).await.is_err() {
-                                break;
+                        while let Some(item) = loopback.rx.recv().await {
+                            match item {
+                                Ok(pcm) => {
+                                    if wr.write_all(&pcm).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "audio loopback failed");
+                                    let _ = handle
+                                        .extended_data(channel_id, 1, format!("gliff-win: {err}\n"))
+                                        .await;
+                                    exit_code = 1;
+                                    break;
+                                }
                             }
                         }
-                        Err(err) => {
-                            tracing::warn!(%err, "audio loopback failed");
-                            let _ = handle
-                                .extended_data(channel_id, 1, format!("gliff-win: {err}\n"))
-                                .await;
-                            exit_code = 1;
-                            break;
-                        }
-                    }
+                        drop(loopback);
+                        let _ = wr.shutdown().await;
+                        let _ = handle.exit_status_request(channel_id, exit_code).await;
+                        let _ = handle.eof(channel_id).await;
+                        let _ = handle.close(channel_id).await;
+                    });
                 }
-                drop(loopback);
-                let _ = wr.shutdown().await;
-                let _ = handle.exit_status_request(channel_id, exit_code).await;
-                let _ = handle.eof(channel_id).await;
-                let _ = handle.close(channel_id).await;
-            });
+            }
             return Ok(());
         }
 
@@ -877,19 +907,14 @@ pub fn parse_user_output(user: &str) -> Option<String> {
     Some(idx.to_string())
 }
 
-/// Whether `cmdline` asks for listen-only desktop audio (`gliff-server --audio`).
-fn is_audio_command(cmdline: &str) -> bool {
-    let trimmed = cmdline.trim();
-    if trimmed.contains([';', '|', '&', '`', '$', '\n', '\r']) {
-        return false;
-    }
-    if trimmed == "--audio" {
-        return true;
-    }
-    let Some(prog) = trimmed.strip_suffix("--audio").map(str::trim) else {
-        return false;
-    };
-    let prog = prog.trim_matches('"').trim_matches('\'');
+#[derive(Debug, PartialEq, Eq)]
+enum AudioCommand {
+    ListDevices,
+    Stream { device: Option<String> },
+}
+
+fn is_gliff_prog(prog: &str) -> bool {
+    let prog = prog.trim().trim_matches('"').trim_matches('\'');
     if prog.is_empty() {
         return false;
     }
@@ -898,6 +923,55 @@ fn is_audio_command(cmdline: &str) -> bool {
         base.to_ascii_lowercase().as_str(),
         "gliff-server" | "gliff-server.exe" | "gliff-win" | "gliff-win.exe"
     )
+}
+
+/// Parse listen-only desktop audio commands:
+/// - `[gliff-server] --audio-devices`
+/// - `[gliff-server] --audio [--audio-device <ID>]`
+fn parse_audio_command(cmdline: &str) -> Option<AudioCommand> {
+    let trimmed = cmdline.trim();
+    if trimmed.contains([';', '|', '&', '`', '$', '\n', '\r']) {
+        return None;
+    }
+    if trimmed == "--audio-devices" {
+        return Some(AudioCommand::ListDevices);
+    }
+    if let Some(prog) = trimmed.strip_suffix("--audio-devices") {
+        let prog = prog.trim();
+        if is_gliff_prog(prog) {
+            return Some(AudioCommand::ListDevices);
+        }
+        return None;
+    }
+    let (prefix, rest) = if let Some(rest) = trimmed.strip_prefix("--audio") {
+        ("", rest)
+    } else {
+        let idx = trimmed.find(" --audio")?;
+        let prog = &trimmed[..idx];
+        if !is_gliff_prog(prog) {
+            return None;
+        }
+        (prog, &trimmed[idx + " --audio".len()..])
+    };
+    let _ = prefix;
+    if rest.is_empty() {
+        return Some(AudioCommand::Stream { device: None });
+    }
+    // Must be whitespace followed by `--audio-device <ID>` or `--audio-device=<ID>`.
+    let rest = rest.strip_prefix(char::is_whitespace)?.trim();
+    let raw_id = if let Some(val) = rest.strip_prefix("--audio-device=") {
+        val.trim()
+    } else {
+        let val = rest.strip_prefix("--audio-device")?;
+        val.strip_prefix(char::is_whitespace)?.trim()
+    };
+    let id = raw_id.trim_matches('\'').trim_matches('"').trim();
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(AudioCommand::Stream {
+        device: Some(id.to_owned()),
+    })
 }
 
 /// Whether `cmdline` tries to be a CUA command but is not a valid one, so it
@@ -913,16 +987,49 @@ mod tests {
 
     #[test]
     fn recognizes_audio_exec_commands_only() {
-        assert!(is_audio_command("--audio"));
-        assert!(is_audio_command("gliff-server --audio"));
-        assert!(is_audio_command("gliff-win.exe --audio"));
-        assert!(is_audio_command(
-            "C:\\Program Files\\gliff-win\\gliff-win.exe --audio"
-        ));
-        assert!(!is_audio_command("gliff-server --stdio"));
-        assert!(!is_audio_command("gliff-server --audio --extra"));
-        assert!(!is_audio_command("gliff-server --audio; calc.exe"));
-        assert!(!is_audio_command("other-bin --audio"));
+        assert_eq!(
+            parse_audio_command("--audio"),
+            Some(AudioCommand::Stream { device: None })
+        );
+        assert_eq!(
+            parse_audio_command("gliff-server --audio"),
+            Some(AudioCommand::Stream { device: None })
+        );
+        assert_eq!(
+            parse_audio_command("gliff-win.exe --audio"),
+            Some(AudioCommand::Stream { device: None })
+        );
+        assert_eq!(
+            parse_audio_command("C:\\Program Files\\gliff-win\\gliff-win.exe --audio"),
+            Some(AudioCommand::Stream { device: None })
+        );
+        assert_eq!(
+            parse_audio_command("gliff-server --audio-devices"),
+            Some(AudioCommand::ListDevices)
+        );
+        assert_eq!(
+            parse_audio_command("--audio-devices"),
+            Some(AudioCommand::ListDevices)
+        );
+        assert_eq!(
+            parse_audio_command(
+                "gliff-server --audio --audio-device '{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}'"
+            ),
+            Some(AudioCommand::Stream {
+                device: Some("{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}".into())
+            })
+        );
+        assert_eq!(
+            parse_audio_command("gliff-server --audio --audio-device=dev-1"),
+            Some(AudioCommand::Stream {
+                device: Some("dev-1".into())
+            })
+        );
+        assert_eq!(parse_audio_command("gliff-server --stdio"), None);
+        assert_eq!(parse_audio_command("gliff-server --audio --extra"), None);
+        assert_eq!(parse_audio_command("gliff-server --audio; calc.exe"), None);
+        assert_eq!(parse_audio_command("other-bin --audio"), None);
+        assert_eq!(parse_audio_command("other-bin --audio-devices"), None);
     }
 
     #[test]

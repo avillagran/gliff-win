@@ -12,7 +12,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+
+/// One active Windows audio output device that can be listened to via loopback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
 
 /// Wire PCM format expected by `gliff`'s `sound.rs` (`pw-play` / PipeWire).
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
@@ -202,10 +211,21 @@ impl Drop for LoopbackStream {
     }
 }
 
-/// Start capturing Windows' default output in WASAPI loopback mode without
-/// muting local speakers.
+/// List active Windows audio output devices (default first, then by name).
 #[cfg(windows)]
-pub fn start_loopback() -> LoopbackStream {
+pub fn list_output_devices() -> anyhow::Result<Vec<AudioDevice>> {
+    win_impl::list_output_devices()
+}
+
+#[cfg(not(windows))]
+pub fn list_output_devices() -> anyhow::Result<Vec<AudioDevice>> {
+    Ok(Vec::new())
+}
+
+/// Start capturing a Windows audio output device (`None` = default output) in
+/// WASAPI loopback mode without muting local speakers.
+#[cfg(windows)]
+pub fn start_loopback(device_id: Option<String>) -> LoopbackStream {
     let (tx, rx) = mpsc::channel(32);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -213,7 +233,7 @@ pub fn start_loopback() -> LoopbackStream {
     std::thread::Builder::new()
         .name("gliff-audio-loopback".into())
         .spawn(move || {
-            if let Err(err) = win_impl::capture_loop(&tx, &stop_flag) {
+            if let Err(err) = win_impl::capture_loop(device_id.as_deref(), &tx, &stop_flag) {
                 if !stop_flag.load(Ordering::Relaxed) {
                     let _ = tx.blocking_send(Err(format!("{err:#}")));
                 }
@@ -225,7 +245,7 @@ pub fn start_loopback() -> LoopbackStream {
 }
 
 #[cfg(not(windows))]
-pub fn start_loopback() -> LoopbackStream {
+pub fn start_loopback(_device_id: Option<String>) -> LoopbackStream {
     let (tx, rx) = mpsc::channel(1);
     let _ = tx.try_send(Err(
         "WASAPI loopback audio is only supported on Windows".into()
@@ -244,10 +264,13 @@ mod win_impl {
     use anyhow::{anyhow, Context, Result};
     use bytes::Bytes;
     use tokio::sync::mpsc;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+        eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
         MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
@@ -255,12 +278,15 @@ mod win_impl {
     use windows::Win32::Media::Multimedia::{
         KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
     };
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PropVariantToStringAlloc,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
+        COINIT_MULTITHREADED, STGM_READ,
     };
 
-    use super::{PcmResampler, SampleFormat, SILENCE_CHUNK_BYTES};
+    use super::{AudioDevice, PcmResampler, SampleFormat, SILENCE_CHUNK_BYTES};
 
     const WAVE_FORMAT_PCM: u16 = 1;
     /// 20 ms WASAPI buffer duration in 100-nanosecond units.
@@ -282,6 +308,86 @@ mod win_impl {
                 unsafe { CoTaskMemFree(Some(self.0.cast())) };
             }
         }
+    }
+
+    struct PwstrGuard(PWSTR);
+    impl Drop for PwstrGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Pointer came from a COM task-allocated string API.
+                unsafe { CoTaskMemFree(Some(self.0 .0.cast())) };
+            }
+        }
+    }
+
+    fn device_id_string(device: &IMMDevice) -> Result<String> {
+        // SAFETY: Valid `IMMDevice`; returned PWSTR freed by `PwstrGuard`.
+        let raw = unsafe { device.GetId() }.context("IMMDevice::GetId")?;
+        let _guard = PwstrGuard(raw);
+        // SAFETY: `GetId` returns a NUL-terminated UTF-16 string.
+        let s = unsafe { raw.to_string() }.context("decode device ID")?;
+        Ok(s)
+    }
+
+    fn device_friendly_name(device: &IMMDevice) -> Option<String> {
+        // SAFETY: Opens read-only property store on a valid `IMMDevice`.
+        let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+        // SAFETY: Queries standard friendly-name property key.
+        let mut prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+        // SAFETY: Converts valid `PROPVARIANT` to a COM-allocated wide string.
+        let raw = unsafe { PropVariantToStringAlloc(&prop) };
+        // SAFETY: Releases any resources owned by `prop`.
+        let _ = unsafe { PropVariantClear(&mut prop) };
+        let raw = raw.ok()?;
+        let _guard = PwstrGuard(raw);
+        // SAFETY: `PropVariantToStringAlloc` returns a NUL-terminated UTF-16 string.
+        let name = unsafe { raw.to_string() }.ok()?;
+        let trimmed = name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub fn list_output_devices() -> Result<Vec<AudioDevice>> {
+        // SAFETY: Initialize COM for this worker thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        hr.ok().context("CoInitializeEx for audio device listing")?;
+        let _com = ComGuard;
+
+        // SAFETY: COM is initialized on this thread.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                .context("create MMDeviceEnumerator")?;
+
+        // SAFETY: Queries default render endpoint; OK if none exists.
+        let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+            .ok()
+            .and_then(|d| device_id_string(&d).ok());
+
+        // SAFETY: Enumerates active render endpoints.
+        let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+            .context("EnumAudioEndpoints")?;
+        // SAFETY: Valid `IMMDeviceCollection`.
+        let count = unsafe { collection.GetCount() }.context("IMMDeviceCollection::GetCount")?;
+
+        let mut devices = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            // SAFETY: `i < count`.
+            let item = unsafe { collection.Item(i) };
+            let Ok(device) = item else {
+                continue;
+            };
+            let Ok(id) = device_id_string(&device) else {
+                continue;
+            };
+            let name = device_friendly_name(&device).unwrap_or_else(|| id.clone());
+            let default = default_id.as_deref() == Some(id.as_str());
+            devices.push(AudioDevice { id, name, default });
+        }
+        devices.sort_by(|a, b| {
+            b.default
+                .cmp(&a.default)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(devices)
     }
 
     fn parse_mix_format(ptr: *const WAVEFORMATEX) -> Result<(u32, usize, SampleFormat)> {
@@ -332,7 +438,11 @@ mod win_impl {
         Ok((rate, channels, format))
     }
 
-    pub fn capture_loop(tx: &mpsc::Sender<Result<Bytes, String>>, stop: &AtomicBool) -> Result<()> {
+    pub fn capture_loop(
+        device_id: Option<&str>,
+        tx: &mpsc::Sender<Result<Bytes, String>>,
+        stop: &AtomicBool,
+    ) -> Result<()> {
         // SAFETY: Initialize COM for this dedicated capture thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         hr.ok().context("CoInitializeEx for audio capture")?;
@@ -342,9 +452,9 @@ mod win_impl {
             if stop.load(Ordering::Relaxed) || tx.is_closed() {
                 return Ok(());
             }
-            match run_device(tx, stop) {
+            match run_device(device_id, tx, stop) {
                 Ok(()) => return Ok(()),
-                Err(e) if is_device_invalidated(&e) => {
+                Err(e) if is_device_invalidated(&e) && device_id.is_none() => {
                     tracing::info!("default Windows audio device changed; reopening loopback");
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
@@ -362,15 +472,26 @@ mod win_impl {
         })
     }
 
-    fn run_device(tx: &mpsc::Sender<Result<Bytes, String>>, stop: &AtomicBool) -> Result<()> {
+    fn run_device(
+        device_id: Option<&str>,
+        tx: &mpsc::Sender<Result<Bytes, String>>,
+        stop: &AtomicBool,
+    ) -> Result<()> {
         // SAFETY: COM is initialized on this thread.
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .context("create MMDeviceEnumerator")?;
 
-        // SAFETY: Standard WASAPI call for the default render endpoint.
-        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-            .context("open default Windows audio output device")?;
+        let device = if let Some(id) = device_id {
+            let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is NUL-terminated and outlives the `GetDevice` call.
+            let dev = unsafe { enumerator.GetDevice(PCWSTR::from_raw(wide.as_ptr())) };
+            dev.with_context(|| format!("open Windows audio output device {id}"))?
+        } else {
+            // SAFETY: Standard WASAPI call for the default render endpoint.
+            unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+                .context("open default Windows audio output device")?
+        };
 
         // SAFETY: Activates `IAudioClient` on the default render endpoint.
         let client: IAudioClient =
