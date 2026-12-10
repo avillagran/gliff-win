@@ -146,6 +146,32 @@ pub fn apply_blocking(data_dir: &Path, settings: &CuaSettings) -> Result<()> {
     Ok(())
 }
 
+/// Ensure `cua-driver.exe` + its `.sha256` manifest are installed during
+/// `--install` when CUA is enabled and the driver is missing or lacks a valid
+/// integrity manifest (e.g. upgrading from v0.2.4). Returns `Ok(Some(msg))`
+/// when installed, `Ok(None)` when already valid or CUA is disabled.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn ensure_driver_blocking(data_dir: &Path) -> Result<Option<String>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let manager = manager(data_dir);
+    rt.block_on(async {
+        let status = manager.status().await;
+        if !status.enabled || (status.installed && status.driver_version.is_some()) {
+            return Ok(None);
+        }
+        let result = manager
+            .install(None)
+            .await
+            .context("installing cua-driver")?;
+        Ok(Some(format!(
+            "{} at {} (sha256 {})",
+            result.message, result.path, result.sha256
+        )))
+    })
+}
+
 /// Best-effort kill switch for `--uninstall`: cut every CUA session and stop
 /// the driver daemons this process can reach.
 #[cfg_attr(not(windows), allow(dead_code))]

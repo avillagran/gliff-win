@@ -215,7 +215,7 @@ fn main() -> Result<()> {
     }
 
     if cli.is_cua_only() {
-        return cua::apply_blocking(&cua::data_dir(cli.data_dir.as_deref()), &cua_settings);
+        return service::apply_cua(cli.data_dir.as_deref(), &cua_settings);
     }
     if cli.uninstall {
         return service::uninstall();

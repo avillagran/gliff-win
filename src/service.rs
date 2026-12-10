@@ -542,6 +542,11 @@ pub fn install(
 }
 
 #[cfg(not(windows))]
+pub fn apply_cua(data_dir: Option<&Path>, cua: &crate::cua::CuaSettings) -> Result<()> {
+    crate::cua::apply_blocking(&crate::cua::data_dir(data_dir), cua)
+}
+
+#[cfg(not(windows))]
 pub fn uninstall() -> Result<()> {
     anyhow::bail!("--uninstall is only supported on Windows")
 }
@@ -552,7 +557,7 @@ pub fn run_service(_ssh_addr: String, _data_dir: PathBuf, _prompt_new_keys: bool
 }
 
 #[cfg(windows)]
-pub use win::{install, run_service, uninstall};
+pub use win::{apply_cua, install, run_service, uninstall};
 
 #[cfg(windows)]
 mod win {
@@ -1416,18 +1421,59 @@ mod win {
         res
     }
 
-    /// Apply `--allow-cua` / `--disable-cua` / `--cua-permission-mode` /
-    /// `--install-cua` to the service's data directory.
-    fn install_cua(data_dir: &Path, cua: &CuaSettings) -> Result<()> {
-        if !cua.is_requested() {
-            return Ok(());
+    /// Apply standalone CUA flags (`--install-cua`, `--allow-cua`,
+    /// `--disable-cua`, `--cua-permission-mode`), automatically requesting UAC
+    /// elevation when not already elevated so writing to `C:\ProgramData\gliff-win`
+    /// works from a normal PowerShell window.
+    pub fn apply_cua(data_dir: Option<&Path>, cua: &CuaSettings) -> Result<()> {
+        if !is_elevated() {
+            let mut args = cua.to_args();
+            if let Some(d) = data_dir {
+                args.push_str(" --data-dir ");
+                args.push_str(&quote_win_arg(&d.to_string_lossy()));
+            }
+            return relaunch_elevated(&args);
         }
-        append_install_log(
-            data_dir,
-            &format!("applying CUA settings: {}", cua.to_args()),
-        );
-        crate::cua::apply_blocking(data_dir, cua)
-            .context("the GliffWin service is installed, but applying the CUA settings failed")
+        if cua.install_driver {
+            let _ = terminate_processes_named(&["cua-driver.exe", "cua-driver-uia.exe"]);
+        }
+        crate::cua::apply_blocking(&crate::cua::data_dir(data_dir), cua)
+    }
+
+    /// Apply `--allow-cua` / `--disable-cua` / `--cua-permission-mode` /
+    /// `--install-cua` to the service's data directory, and automatically
+    /// install/refresh `cua-driver.exe` + its `.sha256` manifest during
+    /// `--install` whenever CUA is enabled and the driver is missing or stale.
+    fn install_cua(data_dir: &Path, cua: &CuaSettings) -> Result<()> {
+        if cua.is_requested() {
+            append_install_log(
+                data_dir,
+                &format!("applying CUA settings: {}", cua.to_args()),
+            );
+            crate::cua::apply_blocking(data_dir, cua).context(
+                "the GliffWin service is installed, but applying the CUA settings failed",
+            )?;
+        }
+        if !cua.disable && !cua.install_driver {
+            match crate::cua::ensure_driver_blocking(data_dir) {
+                Ok(Some(msg)) => {
+                    eprintln!("{msg}");
+                    append_install_log(data_dir, &format!("installed cua-driver: {msg}"));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // Best-effort during plain `--install` so offline installs
+                    // still complete cleanly; explicit `--install-cua` above
+                    // remains fatal on failure.
+                    eprintln!("Warning: could not pre-install cua-driver: {e:#}");
+                    append_install_log(
+                        data_dir,
+                        &format!("warning: could not pre-install cua-driver: {e:#}"),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn install_elevated(
@@ -1502,7 +1548,11 @@ mod win {
         if killed > 0 {
             eprintln!("Stopped {killed} existing gliff-win.exe process(es).");
         }
-        if stopped_existing || killed > 0 {
+        let killed_cua = terminate_processes_named(&["cua-driver.exe", "cua-driver-uia.exe"]);
+        if killed_cua > 0 {
+            eprintln!("Stopped {killed_cua} existing cua-driver process(es).");
+        }
+        if stopped_existing || killed > 0 || killed_cua > 0 {
             // Brief settle time so Windows releases executable image mappings
             // and open file handles inside `data_dir` before hardening/quarantine.
             std::thread::sleep(Duration::from_millis(250));
@@ -1902,6 +1952,10 @@ mod win {
     /// Terminate any other `gliff-win.exe` process (e.g. a non-elevated instance
     /// started manually from PowerShell) so the elevated service can bind port 2222.
     fn terminate_other_gliff_instances() -> usize {
+        terminate_processes_named(&["gliff-win.exe"])
+    }
+
+    fn terminate_processes_named(exe_names: &[&str]) -> usize {
         // SAFETY: GetCurrentProcessId has no preconditions.
         let my_pid = unsafe { GetCurrentProcessId() };
         // SAFETY: Standard Toolhelp process snapshot.
@@ -1930,7 +1984,10 @@ mod win {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("gliff-win.exe") {
+                if exe_names
+                    .iter()
+                    .any(|target| name.eq_ignore_ascii_case(target))
+                {
                     // SAFETY: Opening and terminating another gliff-win.exe instance during --install.
                     let opened = unsafe {
                         OpenProcess(
