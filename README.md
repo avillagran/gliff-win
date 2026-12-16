@@ -48,10 +48,10 @@ Captured live in Windows Task Manager with both servers running simultaneously (
 Run this in PowerShell on your Windows PC (prompts UAC once):
 
 ```powershell
-irm https://github.com/avillagran/gliff-win/releases/latest/download/gliff-win.exe -OutFile "$env:TEMP\gliff-win.exe"; & "$env:TEMP\gliff-win.exe" --install
+irm https://raw.githubusercontent.com/avillagran/gliff-win/main/scripts/install.ps1 | iex
 ```
 
-`--install` stages the binary, atomically swaps it into `C:\Program Files\gliff-win\gliff-win.exe` (rolling back and restarting the previous service if anything fails), migrates any existing SSH keys to `C:\ProgramData\gliff-win\`, opens TCP port `2222` in Windows Defender Firewall, and starts the **`GliffWin`** `SYSTEM` service (`Automatic` start on reboot, no console window).
+`install.ps1` downloads the latest `gliff-win.exe`, prints its SHA-256, and runs `gliff-win.exe --install` elevated. `--install` stages the binary, atomically swaps it into `C:\Program Files\gliff-win\gliff-win.exe` (rolling back and restarting the previous service if anything fails), migrates any existing SSH keys to `C:\ProgramData\gliff-win\`, opens TCP port `2222` in Windows Defender Firewall, and starts the **`GliffWin`** `SYSTEM` service (`Automatic` start on reboot, no console window).
 
 For headless or pre-authorized setups without desktop approval popups:
 
