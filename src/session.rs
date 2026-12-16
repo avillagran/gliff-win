@@ -493,13 +493,15 @@ impl Session {
             ClientMsg::SetStreaming { paused } => {
                 if paused != self.paused {
                     self.paused = paused;
-                    self.stream_sub().set_paused(paused);
                     if paused {
+                        self.stream_sub().set_paused(true);
                         tracing::debug!("pausing Windows video stream for hidden client");
                         self.ctl.note_idle(Instant::now());
                     } else {
                         tracing::debug!("resuming Windows video stream");
+                        self.ready_reported = false;
                         self.sync_readiness();
+                        self.stream_sub().set_paused(false);
                     }
                 }
             }
@@ -558,10 +560,13 @@ impl Session {
     fn on_stream_event(&mut self, ev: Option<StreamEvent>) -> ControlFlow<()> {
         match ev {
             Some(StreamEvent::Frame(frame)) => {
+                // `fan_out_frame` always cleared `sub.ready` before queueing
+                // this frame, so clear `ready_reported` even if we paused in
+                // between; otherwise resuming never calls `mark_ready()` again.
+                self.ready_reported = false;
                 if self.paused {
                     return ControlFlow::Continue(());
                 }
-                self.ready_reported = false;
                 let aux = if self.stream_sub().strip_aux() {
                     Bytes::new()
                 } else {
