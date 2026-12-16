@@ -987,11 +987,12 @@ dependencies = [
 
 [[package]]
 name = "gliff-cua"
-version = "0.5.0"
-source = "git+https://github.com/avillagran/gliff?branch=feat%2Fcua-mcp#228e7df69c9f5a58500bee08122bddb90a2d7cf2"
+version = "0.5.1"
+source = "git+https://github.com/avillagran/gliff?rev=2a9bfce742bbd07209815516f3969b8fb7bd3d5a#2a9bfce742bbd07209815516f3969b8fb7bd3d5a"
 dependencies = [
  "anyhow",
  "flate2",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -1006,8 +1007,8 @@ dependencies = [
 
 [[package]]
 name = "gliff-proto"
-version = "0.4.1"
-source = "git+https://github.com/omacom/gliff?tag=v0.4.1#58c742452ded3f10a2ce61f60eb4845f18205e29"
+version = "0.5.1"
+source = "git+https://github.com/avillagran/gliff?rev=2a9bfce742bbd07209815516f3969b8fb7bd3d5a#2a9bfce742bbd07209815516f3969b8fb7bd3d5a"
 dependencies = [
  "minicbor",
  "rayon",
@@ -1016,8 +1017,8 @@ dependencies = [
 
 [[package]]
 name = "gliff-sw"
-version = "0.4.1"
-source = "git+https://github.com/omacom/gliff?tag=v0.4.1#58c742452ded3f10a2ce61f60eb4845f18205e29"
+version = "0.5.1"
+source = "git+https://github.com/avillagran/gliff?rev=2a9bfce742bbd07209815516f3969b8fb7bd3d5a#2a9bfce742bbd07209815516f3969b8fb7bd3d5a"
 dependencies = [
  "gliff-proto",
  "openh264",
@@ -1029,8 +1030,8 @@ dependencies = [
 
 [[package]]
 name = "gliff-transport"
-version = "0.4.1"
-source = "git+https://github.com/omacom/gliff?tag=v0.4.1#58c742452ded3f10a2ce61f60eb4845f18205e29"
+version = "0.5.1"
+source = "git+https://github.com/avillagran/gliff?rev=2a9bfce742bbd07209815516f3969b8fb7bd3d5a#2a9bfce742bbd07209815516f3969b8fb7bd3d5a"
 dependencies = [
  "bytes",
  "gliff-proto",
@@ -1042,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-win"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "anyhow",
  "bytes",

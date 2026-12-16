@@ -1,6 +1,6 @@
 [package]
 name = "gliff-win"
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 license = "MIT"
 description = "Native Windows server implementing the Gliff remote desktop protocol (4:4:4 GPU + CPU fallback + embedded SSH)"
@@ -14,13 +14,11 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "warn"
 
 [dependencies]
-# Core Gliff protocol, transport, and software fallback crates from upstream omacom/gliff
-gliff-proto = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
-gliff-transport = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
-gliff-sw = { git = "https://github.com/omacom/gliff", tag = "v0.4.1" }
-# Shared computer-use agent (cua-driver) integration.
-# Switch to git = "https://github.com/omacom/gliff" once the upstream CUA PR merges (or avillagran/gliff feat/cua-mcp)
-gliff-cua = { git = "https://github.com/avillagran/gliff", branch = "feat/cua-mcp" }
+# Core Gliff protocol (0.5.1 + stream-pause), transport, optimized gliff-sw, and CUA integration
+gliff-proto = { git = "https://github.com/avillagran/gliff", rev = "2a9bfce742bbd07209815516f3969b8fb7bd3d5a" }
+gliff-transport = { git = "https://github.com/avillagran/gliff", rev = "2a9bfce742bbd07209815516f3969b8fb7bd3d5a" }
+gliff-sw = { git = "https://github.com/avillagran/gliff", rev = "2a9bfce742bbd07209815516f3969b8fb7bd3d5a" }
+gliff-cua = { git = "https://github.com/avillagran/gliff", rev = "2a9bfce742bbd07209815516f3969b8fb7bd3d5a" }
 
 anyhow = "1"
 tracing = "0.1"

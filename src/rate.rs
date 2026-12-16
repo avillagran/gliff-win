@@ -519,6 +519,9 @@ pub struct RateController {
     /// Set by `--bitrate`: an upper cap the target never exceeds.
     fixed_cap: Option<u32>,
     slow_start: bool,
+    /// The handshake round trip put the client on the local network: the
+    /// start rate and buffer window no longer assume a slow link.
+    lan_start: bool,
     started: Option<Instant>,
     startup_idle_since: Option<Instant>,
     last_congestion: Option<Instant>,
@@ -543,6 +546,9 @@ pub const MAX_BPP: f64 = 0.1;
 pub const MIN_BPP: f64 = 0.005;
 pub const FLOOR_BPP: f64 = 0.03;
 const INITIAL_BPS: u32 = 3_000_000;
+/// A handshake round trip at or under this puts the client on the local
+/// network, ruling out the slow access links `INITIAL_BPS` is cautious for.
+pub const LAN_RTT: Duration = Duration::from_millis(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONGESTION_RECENCY: Duration = Duration::from_secs(2);
 
@@ -555,6 +561,7 @@ impl RateController {
             target: 0,
             fixed_cap,
             slow_start: true,
+            lan_start: false,
             started: None,
             startup_idle_since: None,
             last_congestion: None,
@@ -633,15 +640,37 @@ impl RateController {
         }
     }
 
+    /// Called once, before the first frame, with the handshake round trip.
+    /// On a local network (`rtt <= LAN_RTT`) this lifts the start rate to
+    /// half the ceiling and unlocks the budget-sized buffer window; returns
+    /// true when the encoder needs the new rate and window.
+    pub fn on_handshake_rtt(&mut self, rtt: Duration) -> bool {
+        debug_assert!(!self.got_ack);
+        if rtt > LAN_RTT {
+            return false;
+        }
+        self.lan_start = true;
+        let next = (self.effective_max() / 2).max(self.target);
+        tracing::info!(
+            rtt_ms = rtt.as_secs_f64() * 1000.0,
+            from = self.target,
+            to = next,
+            "local-network start"
+        );
+        self.target = next;
+        true
+    }
+
     /// Per-stream bits available for one frame at this pace.
     pub fn budget_per_frame(&self, fps_cmd: u32) -> u32 {
         self.target / (self.streams * fps_cmd.max(1))
     }
 
     /// The rate-control buffer window: small when the budget is tight or
-    /// nothing is known yet, so one keyframe cannot stall a slow link.
+    /// nothing is known yet, so one keyframe cannot stall a slow link. A
+    /// local-network start sizes it by the budget from the first frame.
     pub fn vbv_ms(&self, fps_cmd: u32) -> u32 {
-        if !self.got_ack {
+        if !self.got_ack && !self.lan_start {
             250
         } else if self.budget_per_frame(fps_cmd) < 2 * self.floor_bpf {
             100
@@ -789,26 +818,16 @@ impl LinkEstimator {
     }
 }
 
-/// The shortest time between two rebuilds of the CPU encoder for a rate
-/// change that is not a congestion cut.
-pub const CPU_REBUILD_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Whether the CPU encoder should be rebuilt for a new target. OpenH264
-/// fixes its rate at creation, so every rebuild sends a keyframe, and a
-/// keyframe at screen-content bitrates blurs fine text. The commanded frame
-/// rate follows the measured encode time and swings by a third from frame
-/// to frame on a busy CPU: rebuilding on every swing made one frame in three
-/// a keyframe. So a cut of a quarter or more (congestion) applies at once,
-/// and otherwise only a move of 10% in bitrate or 25% in frame rate does,
-/// at most once per [`CPU_REBUILD_INTERVAL`].
-pub fn cpu_rebuild_due(current: (u32, u32), wanted: (u32, u32), since_rebuild: Duration) -> bool {
+/// Whether a live CPU encoder rate update is meaningful enough to forward
+/// to OpenH264's `SetOption`. Live updates do not rebuild or emit an IDR,
+/// so no cooldown is needed; small jitter is still filtered out.
+pub fn cpu_rate_update_due(current: (u32, u32), wanted: (u32, u32)) -> bool {
     let ((bitrate, framerate), (new_bitrate, new_framerate)) = (current, wanted);
     let relative = |a: u32, b: u32| (b as f64 - a as f64).abs() / a.max(1) as f64;
     if (new_bitrate as f64) <= bitrate as f64 * 0.75 {
         return true;
     }
-    since_rebuild >= CPU_REBUILD_INTERVAL
-        && (relative(bitrate, new_bitrate) >= 0.10 || relative(framerate, new_framerate) >= 0.25)
+    relative(bitrate, new_bitrate) >= 0.10 || relative(framerate, new_framerate) >= 0.25
 }
 
 #[cfg(test)]
@@ -816,20 +835,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cpu_rebuilds_are_paced_except_for_congestion() {
-        let soon = Duration::from_millis(300);
-        let later = CPU_REBUILD_INTERVAL;
-        // The frame rate swings that rebuilt the encoder on every frame.
-        assert!(!cpu_rebuild_due((22_000_000, 30), (22_000_000, 25), soon));
-        assert!(!cpu_rebuild_due((22_000_000, 30), (22_000_000, 35), soon));
-        // A small move never rebuilds, however long it has been.
-        assert!(!cpu_rebuild_due((22_000_000, 30), (21_000_000, 27), later));
-        // A real move rebuilds once the interval has passed.
-        assert!(cpu_rebuild_due((22_000_000, 30), (22_000_000, 20), later));
-        assert!(cpu_rebuild_due((3_000_000, 30), (21_000_000, 30), later));
-        assert!(!cpu_rebuild_due((3_000_000, 30), (21_000_000, 30), soon));
-        // A congestion cut applies at once.
-        assert!(cpu_rebuild_due((22_000_000, 30), (15_000_000, 30), soon));
+    fn cpu_rate_updates_ignore_small_jitter_and_apply_real_moves() {
+        assert!(!cpu_rate_update_due((22_000_000, 30), (21_000_000, 27)));
+        assert!(cpu_rate_update_due((22_000_000, 30), (22_000_000, 20)));
+        assert!(cpu_rate_update_due((3_000_000, 30), (21_000_000, 30)));
+        assert!(cpu_rate_update_due((22_000_000, 30), (15_000_000, 30)));
+    }
+
+    #[test]
+    fn lan_handshake_rtt_lifts_start_rate_and_vbv() {
+        let mut ctl = RateController::new(1920 * 1080, 2, 60, None);
+        assert_eq!(ctl.target(), INITIAL_BPS);
+        assert_eq!(ctl.vbv_ms(30), 250);
+        assert!(!ctl.on_handshake_rtt(Duration::from_millis(20)));
+        assert_eq!(ctl.target(), INITIAL_BPS);
+        assert!(ctl.on_handshake_rtt(Duration::from_millis(2)));
+        assert!(ctl.target() > INITIAL_BPS);
+        assert_eq!(ctl.vbv_ms(30), 500);
     }
 
     const MS: Duration = Duration::from_millis(1);

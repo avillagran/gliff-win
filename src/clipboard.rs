@@ -123,9 +123,10 @@ impl Bridge {
         match self.transfers.on_msg(msg, payload) {
             Some(Event::Offer {
                 serial,
+                seen_server,
                 mime_types,
                 files,
-            }) => self.on_remote_offer(serial, mime_types, files),
+            }) => self.on_remote_offer(serial, seen_server, mime_types, files),
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
             None => {}
         }
@@ -146,7 +147,20 @@ impl Bridge {
         }
     }
 
-    fn on_remote_offer(&self, serial: u32, mime_types: Vec<String>, files: Vec<ClipboardFile>) {
+    fn on_remote_offer(
+        &self,
+        serial: u32,
+        seen_server: Option<u32>,
+        mime_types: Vec<String>,
+        files: Vec<ClipboardFile>,
+    ) {
+        // Crossed copies keep the host's: the client made this offer before
+        // ours reached it, and drops its own selection once ours does.
+        if seen_server.is_some_and(|s| s != self.local.borrow().serial)
+            && !self.local.borrow().mime_types.is_empty()
+        {
+            return;
+        }
         let advertise = local_mimes_for_offer(&mime_types, !files.is_empty());
         let text_mime = pick_text_mime(&mime_types);
         let has_binary = advertise
@@ -254,6 +268,7 @@ impl Bridge {
             let _ = transfers
                 .send(ClipboardMsg::Offer {
                     serial: gen as u32,
+                    seen_server: None,
                     mime_types: offered,
                     files: entries,
                 })

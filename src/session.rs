@@ -11,9 +11,9 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
-    features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
+    version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, ERROR_NO_CHROMA, ERROR_NO_CODEC,
-    ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    ERROR_SETUP, ERROR_VERSION, FEATURE_STREAM_PAUSE, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -24,7 +24,7 @@ use crate::capture::{select_monitor, SharedDevice};
 use crate::clipboard::{Bridge, WinClipboard};
 use crate::input::Input;
 use crate::platform::{HighResTimer, InputCmd, LocalClipboardEvent, MonitorInfo};
-use crate::rate::{Ladder, LinkEstimator, RateController};
+use crate::rate::{Ladder, LinkEstimator, RateController, LAN_RTT};
 use crate::stream_hub::{
     self, StreamBudget, StreamConfigSnapshot, StreamEvent, StreamSubscription, MAX_FPS,
 };
@@ -116,7 +116,7 @@ where
                 output: monitor.name.clone(),
             },
             outputs: proto_outputs,
-            features: features(),
+            features: vec![FEATURE_STREAM_PAUSE.to_string()],
         })
         .await?;
 
@@ -164,9 +164,12 @@ where
         MAX_FPS,
     );
 
-    // Pipelined Ping seeds RTT before the first frame ack arrives.
+    // Pipelined Ping seeds RTT before the first frame ack arrives. Wait up to
+    // LAN_RTT right after StreamConfig so a LAN client starts sharp on frame 0.
+    let ping_sent = Instant::now();
     writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
     writer.write_msg(&stream_config(&initial_cfg)).await?;
+    let (handshake_rtt, first_msg) = await_pong(&mut reader, ping_sent).await?;
 
     let input = report_setup(
         &mut writer,
@@ -186,7 +189,7 @@ where
         win_clipboard,
     );
 
-    let mut msg_rx = spawn_reader(reader);
+    let mut msg_rx = spawn_reader(reader, first_msg);
     let (writer, mut write_reports) = Writer::spawn(writer);
     let mut clip_open = true;
 
@@ -203,8 +206,18 @@ where
         frame_id: 0,
         blocked_noted: false,
         ready_reported: true,
+        paused: false,
         cursor_shape_id: 0,
     };
+
+    if let Some(rtt) = handshake_rtt {
+        session
+            .link
+            .seed_rtt(Instant::now(), rtt.as_secs_f64() * 1000.0);
+        if session.ctl.on_handshake_rtt(rtt) {
+            session.push_budget();
+        }
+    }
 
     loop {
         let flow = tokio::select! {
@@ -291,20 +304,43 @@ enum Inbound {
     Clipboard(ClipboardMsg, Bytes),
 }
 
-fn spawn_reader<R>(mut reader: Framed<R>) -> UnboundedReceiver<Inbound>
+async fn await_pong<R>(
+    reader: &mut Framed<R>,
+    sent: Instant,
+) -> Result<(Option<Duration>, Option<ClientMsg>)>
+where
+    R: AsyncRead + Unpin,
+{
+    let msg = match tokio::time::timeout(LAN_RTT, reader.read_msg::<ClientMsg>()).await {
+        Err(_) => return Ok((None, None)),
+        Ok(msg) => msg.context("read Pong")?,
+    };
+    if let ClientMsg::Pong { .. } = msg {
+        return Ok((Some(sent.elapsed()), None));
+    }
+    Ok((None, Some(msg)))
+}
+
+fn spawn_reader<R>(
+    mut reader: Framed<R>,
+    mut first: Option<ClientMsg>,
+) -> UnboundedReceiver<Inbound>
 where
     R: AsyncRead + Unpin + 'static,
 {
     let (msg_tx, msg_rx) = mpsc::unbounded_channel();
     tokio::task::spawn_local(async move {
         loop {
-            let msg = match reader.read_msg::<ClientMsg>().await {
-                Ok(m) => m,
-                Err(gliff_transport::Error::Closed) => break,
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot read from client");
-                    break;
-                }
+            let msg = match first.take() {
+                Some(m) => m,
+                None => match reader.read_msg::<ClientMsg>().await {
+                    Ok(m) => m,
+                    Err(gliff_transport::Error::Closed) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot read from client");
+                        break;
+                    }
+                },
             };
             let inbound = match msg.into_clipboard() {
                 Err(msg) => Inbound::Msg(msg),
@@ -343,6 +379,7 @@ struct Session {
     frame_id: u64,
     blocked_noted: bool,
     ready_reported: bool,
+    paused: bool,
     cursor_shape_id: u32,
 }
 
@@ -391,7 +428,7 @@ impl Session {
     }
 
     fn sync_readiness(&mut self) {
-        if self.ready_reported {
+        if self.ready_reported || self.paused {
             return;
         }
         let now = Instant::now();
@@ -449,7 +486,22 @@ impl Session {
                 }
             }
             ClientMsg::RequestKeyframe => {
-                self.stream_sub().request_keyframe();
+                if !self.paused {
+                    self.stream_sub().request_keyframe();
+                }
+            }
+            ClientMsg::SetStreaming { paused } => {
+                if paused != self.paused {
+                    self.paused = paused;
+                    self.stream_sub().set_paused(paused);
+                    if paused {
+                        tracing::debug!("pausing Windows video stream for hidden client");
+                        self.ctl.note_idle(Instant::now());
+                    } else {
+                        tracing::debug!("resuming Windows video stream");
+                        self.sync_readiness();
+                    }
+                }
             }
             ClientMsg::Key { keycode, pressed } => {
                 self.inject(InputCmd::Key {
@@ -495,7 +547,9 @@ impl Session {
             | ClientMsg::ClipboardRequest { .. }
             | ClientMsg::ClipboardAck { .. }
             | ClientMsg::ClipboardAbort { .. }
-            | ClientMsg::Keymap { .. } => {}
+            | ClientMsg::Keymap { .. }
+            | ClientMsg::Locks { .. }
+            | ClientMsg::KeyboardLocks { .. } => {}
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
@@ -504,6 +558,9 @@ impl Session {
     fn on_stream_event(&mut self, ev: Option<StreamEvent>) -> ControlFlow<()> {
         match ev {
             Some(StreamEvent::Frame(frame)) => {
+                if self.paused {
+                    return ControlFlow::Continue(());
+                }
                 self.ready_reported = false;
                 let aux = if self.stream_sub().strip_aux() {
                     Bytes::new()

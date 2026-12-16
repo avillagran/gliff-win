@@ -25,13 +25,16 @@ use tokio::sync::Notify;
 use crate::capture::{CapturedFrame, Capturer, SharedDevice};
 use crate::gpu::{self, GpuEncoder};
 use crate::platform::{CaptureEvent, EncodedFrame, EncoderSettings, MonitorInfo};
-use crate::rate::{cpu_rebuild_due, RateController};
+use crate::rate::{cpu_rate_update_due, RateController};
 
 pub const MAX_FPS: u32 = 60;
 const MAX_REFINES_CPU: u8 = 8;
 const MAX_REFINES_GPU: u8 = 0;
 const REFINE_EVERY: Duration = Duration::from_millis(200);
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
+/// Release idle CPU encoder buffers after this much silence (including when
+/// every subscriber is paused via `stream-pause`).
+const CPU_HIBERNATE_AFTER: Duration = Duration::from_secs(30);
 /// Minimum spacing between backpressure-triggered recovery keyframes so a
 /// single slow client cannot force constant IDRs on fast LAN subscribers.
 const BACKPRESSURE_KF_COOLDOWN: Duration = Duration::from_millis(500);
@@ -151,6 +154,7 @@ struct Subscriber {
     strip_aux: bool,
     awaiting_keyframe: bool,
     ready: bool,
+    paused: bool,
     target_bitrate: u32,
     fps_cap: u32,
     vbv_ms: u32,
@@ -168,21 +172,28 @@ struct HubState {
 
 impl HubState {
     fn has_ready_subscriber(&self) -> bool {
-        self.subs.iter().any(|s| s.ready)
+        self.subs.iter().any(|s| s.ready && !s.paused)
     }
 
     fn effective_budget(&self) -> Option<(u32, u32, u32)> {
         if self.subs.is_empty() {
             return None;
         }
+        let active_count = self.subs.iter().filter(|s| !s.paused).count();
+        let active_only = active_count > 0;
+        let considered = if active_only {
+            active_count
+        } else {
+            self.subs.len()
+        };
         // Use the lowest fps_cap / bitrate requested by active subscribers,
         // keeping a sensible floor when multiple clients share the stream so
         // one congested client does not collapse quality for LAN peers.
-        let multi = self.subs.len() > 1;
+        let multi = considered > 1;
         let mut min_bitrate = u32::MAX;
         let mut min_fps = MAX_FPS;
         let mut min_vbv = u32::MAX;
-        for s in &self.subs {
+        for s in self.subs.iter().filter(|s| !active_only || !s.paused) {
             min_bitrate = min_bitrate.min(s.target_bitrate);
             min_fps = min_fps.min(s.fps_cap);
             min_vbv = min_vbv.min(s.vbv_ms);
@@ -274,6 +285,46 @@ impl StreamSubscription {
                 drop(st);
                 self.stream.inner.wake_worker();
             }
+        }
+    }
+
+    /// Pause or resume video/cursor delivery for this subscriber. When every
+    /// subscriber on a monitor is paused, capture and encoding stop until one
+    /// resumes.
+    pub fn set_paused(&self, paused: bool) {
+        let mut cursor_replay = None;
+        let mut changed = false;
+        {
+            let mut st = self.stream.inner.lock();
+            if let Some(idx) = st.subs.iter().position(|s| s.id == self.sub_id) {
+                if st.subs[idx].paused != paused {
+                    st.subs[idx].paused = paused;
+                    st.rate_dirty = true;
+                    changed = true;
+                    if !paused {
+                        st.subs[idx].awaiting_keyframe = true;
+                        st.want_keyframe = true;
+                        if let Some(shape) = st.last_cursor_shape.clone() {
+                            cursor_replay = Some((st.subs[idx].tx.clone(), shape));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((tx, (width, height, hot_x, hot_y, argb))) = cursor_replay {
+            let _ = tx.send(StreamEvent::CursorShape {
+                width,
+                height,
+                hot_x,
+                hot_y,
+                argb,
+            });
+        }
+        if changed {
+            if !paused {
+                self.stream.inner.notify_activity();
+            }
+            self.stream.inner.wake_worker();
         }
     }
 
@@ -447,6 +498,7 @@ pub fn subscribe(
             strip_aux,
             awaiting_keyframe: true,
             ready: true,
+            paused: false,
             target_bitrate: budget.bitrate,
             fps_cap: budget.fps_cap,
             vbv_ms: budget.vbv_ms,
@@ -563,14 +615,24 @@ impl VideoEncoder {
             Self::Gpu(enc) => enc.set_rate(bitrate, framerate, vbv_ms),
             Self::Cpu(enc) => {
                 let s = enc.settings();
-                if cpu_rebuild_due(
-                    (s.bitrate, s.framerate),
-                    (bitrate, framerate),
-                    enc.rebuilt_at().elapsed(),
-                ) {
+                if cpu_rate_update_due((s.bitrate, s.framerate), (bitrate, framerate)) {
                     enc.set_rate(bitrate, framerate);
                 }
             }
+        }
+    }
+
+    fn hibernate(&mut self) -> bool {
+        match self {
+            Self::Gpu(_) => false,
+            Self::Cpu(enc) => enc.hibernate(),
+        }
+    }
+
+    fn is_hibernated(&self) -> bool {
+        match self {
+            Self::Gpu(_) => false,
+            Self::Cpu(enc) => enc.is_hibernated(),
         }
     }
 
@@ -843,6 +905,7 @@ async fn run_stream_worker(
     let mut fps_cmd: u32 = fps_cap;
     let mut encode_us: f64 = 0.0;
     let mut next_encode_at = Instant::now();
+    let mut last_encode_at = Instant::now();
     let mut refines: u8 = MAX_REFINES_CPU;
     let mut next_refine_at = Instant::now();
     let mut recaptured = false;
@@ -962,6 +1025,7 @@ async fn run_stream_worker(
 
                         let interval = Duration::from_secs_f64(1.0 / fps_cmd.max(1) as f64);
                         next_encode_at = (next_encode_at + interval).max(t0 + interval);
+                        last_encode_at = Instant::now();
 
                         let shared_frame = Arc::new(SharedEncodedFrame {
                             seq,
@@ -1015,6 +1079,9 @@ async fn run_stream_worker(
             has_ready_now && pending.is_none() && last_frame.is_some() && refines < max_refines;
         let refine_wake = next_refine_at.max(next_encode_at);
         let need_first_frame_timer = has_ready_now && seq == 0 && !recaptured;
+        let cpu_hibernate_at = last_encode_at + CPU_HIBERNATE_AFTER;
+        let need_hibernate_timer =
+            matches!(pipe.tier, VideoTier::Cpu) && !pipe.encoder.is_hibernated();
 
         tokio::select! {
             ev = cap_rx.recv() => {
@@ -1078,6 +1145,13 @@ async fn run_stream_worker(
             }
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(refine_wake)),
                 if need_refine_timer => {}
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(cpu_hibernate_at)),
+                if need_hibernate_timer =>
+            {
+                if pipe.encoder.hibernate() {
+                    tracing::info!(display = %monitor.name, "hibernated idle CPU encoder");
+                }
+            }
             _ = async {
                 if let Some(at) = bp_kf_at {
                     tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
@@ -1175,6 +1249,9 @@ fn fan_out_frame(inner: &SharedStreamInner, frame: Arc<SharedEncodedFrame>) {
         let mut out = Vec::with_capacity(st.subs.len());
         let mut skipped_any = false;
         for sub in &mut st.subs {
+            if sub.paused {
+                continue;
+            }
             if sub.awaiting_keyframe {
                 if frame.keyframe && sub.ready {
                     sub.awaiting_keyframe = false;
@@ -1260,7 +1337,11 @@ fn broadcast_cursor_shape(
 ) {
     let targets: Vec<(u64, UnboundedSender<StreamEvent>)> = {
         let st = inner.lock();
-        st.subs.iter().map(|s| (s.id, s.tx.clone())).collect()
+        st.subs
+            .iter()
+            .filter(|s| !s.paused)
+            .map(|s| (s.id, s.tx.clone()))
+            .collect()
     };
     let mut dead = Vec::new();
     for (id, tx) in targets {
@@ -1285,7 +1366,11 @@ fn broadcast_cursor_shape(
 fn broadcast_cursor_pos(inner: &SharedStreamInner, x: f64, y: f64, visible: bool) {
     let targets: Vec<(u64, UnboundedSender<StreamEvent>)> = {
         let st = inner.lock();
-        st.subs.iter().map(|s| (s.id, s.tx.clone())).collect()
+        st.subs
+            .iter()
+            .filter(|s| !s.paused)
+            .map(|s| (s.id, s.tx.clone()))
+            .collect()
     };
     let mut dead = Vec::new();
     for (id, tx) in targets {
@@ -1398,6 +1483,7 @@ mod tests {
                 strip_aux: false,
                 awaiting_keyframe: false,
                 ready: true,
+                paused: false,
                 target_bitrate: 12_000_000,
                 fps_cap: 60,
                 vbv_ms: 500,
@@ -1408,6 +1494,7 @@ mod tests {
                 strip_aux: false,
                 awaiting_keyframe: true,
                 ready: true,
+                paused: false,
                 target_bitrate: 12_000_000,
                 fps_cap: 60,
                 vbv_ms: 500,
@@ -1433,6 +1520,55 @@ mod tests {
         assert!(rx_slow.try_recv().is_err());
         assert!(inner.lock().subs[1].awaiting_keyframe);
         assert!(inner.lock().backpressure_kf_at.is_some());
+    }
+
+    #[test]
+    fn paused_subscribers_skip_frames_and_do_not_keep_stream_ready() {
+        let inner = test_inner();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+
+        {
+            let mut st = inner.lock();
+            st.subs.push(Subscriber {
+                id: 1,
+                tx: tx_a,
+                strip_aux: false,
+                awaiting_keyframe: false,
+                ready: true,
+                paused: true,
+                target_bitrate: 12_000_000,
+                fps_cap: 60,
+                vbv_ms: 500,
+            });
+            st.subs.push(Subscriber {
+                id: 2,
+                tx: tx_b,
+                strip_aux: false,
+                awaiting_keyframe: false,
+                ready: true,
+                paused: false,
+                target_bitrate: 24_000_000,
+                fps_cap: 60,
+                vbv_ms: 500,
+            });
+            assert!(st.has_ready_subscriber());
+            // Paused subscriber's lower bitrate does not cap the active subscriber.
+            assert_eq!(st.effective_budget(), Some((24_000_000, 60, 500)));
+        }
+
+        fan_out_frame(&inner, frame(1, false));
+        assert!(rx_a.try_recv().is_err());
+        assert!(matches!(rx_b.try_recv(), Ok(StreamEvent::Frame(f)) if f.seq == 1));
+        assert!(inner.lock().backpressure_kf_at.is_none());
+
+        // When every subscriber is paused, capture/encode stops.
+        {
+            let mut st = inner.lock();
+            st.subs[1].paused = true;
+            st.subs[1].ready = true;
+            assert!(!st.has_ready_subscriber());
+        }
     }
 
     #[test]
