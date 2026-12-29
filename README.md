@@ -67,19 +67,19 @@ To remove the service, firewall rule, and installed binary:
 
 ### Omarchy — install this Gliff client
 
-The stock `gliff` package only reaches this server through an `~/.ssh/config` entry (next section). To type the address straight into Gliff, install the client build that understands ports on your Omarchy machine:
+The stock `gliff` package only reaches this server through an `~/.ssh/config` entry (next section). To type the address straight into Gliff, install this client build on your Omarchy machine:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/avillagran/gliff/patch/gliff-perf/install.sh | bash
 ```
 
-Then connect with the port, from a terminal or Gliff's address bar:
+Then connect from a terminal or Gliff's address bar:
 
 ```bash
-gliff you@<windows-ip>:2222
+gliff you@<windows-ip>
 ```
 
-Keep the `:2222`: if Windows' own OpenSSH server is on, port 22 belongs to it, and it has no Gliff. Run the installer again after a `gliff` package update, which puts the stock client back. To undo it, run the same command with `bash -s -- --uninstall` in place of `bash`.
+The client finds port 2222 by itself, also when the system's own SSH server answers on port 22. If it says the key there is unknown, add `:2222` to the address to trust it. Run the installer again after a `gliff` package update, which puts the stock client back. To undo it, run the same command with `bash -s -- --uninstall` in place of `bash`.
 
 ### Linux (`~/.ssh/config`)
 
