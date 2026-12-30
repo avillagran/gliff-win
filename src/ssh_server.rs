@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use gliff_cua::{CuaCommand, CuaManager};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
-use russh::server::{Auth, ChannelOpenHandle, Config as SshConfig, Handler, Msg, Server, Session};
+use russh::server::{
+    Auth, ChannelOpenHandle, Config as SshConfig, Handler, Msg, PublicKeyOffer, Server, Session,
+    VerifiedPublicKey,
+};
 use russh::{Channel, ChannelId, MethodKind, MethodSet, SshId};
 use tokio::net::TcpListener;
 
@@ -189,21 +192,21 @@ pub async fn run(opts: SshOptions) -> Result<()> {
     let mut methods = MethodSet::empty();
     methods.push(MethodKind::PublicKey);
 
-    let config = Arc::new(SshConfig {
-        server_id: SshId::Standard("SSH-2.0-gliff_win".into()),
-        methods,
-        auth_rejection_time: Duration::from_millis(200),
-        auth_rejection_time_initial: Some(Duration::from_millis(0)),
-        keys: vec![host_key],
-        // Flow-control window sized for 60 fps 4:4:4 H.264 without wasting RAM.
-        window_size: 2 * 1024 * 1024,
-        maximum_packet_size: 32768,
-        channel_buffer_size: 128,
-        nodelay: true,
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 4,
-        ..Default::default()
-    });
+    // `Config` is non-exhaustive, so it is filled in field by field.
+    let mut config = SshConfig::default();
+    config.server_id = SshId::Standard("SSH-2.0-gliff_win".into());
+    config.methods = methods;
+    config.auth_rejection_time = Duration::from_millis(200);
+    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
+    config.keys = vec![host_key];
+    // Flow-control window sized for 60 fps 4:4:4 H.264 without wasting RAM.
+    config.window_size = 2 * 1024 * 1024;
+    config.maximum_packet_size = 32768;
+    config.channel_buffer_size = 128;
+    config.nodelay = true;
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 4;
+    let config = Arc::new(config);
 
     let listener = TcpListener::bind(&opts.listen_addr)
         .await
@@ -524,8 +527,9 @@ impl Handler for ClientHandler {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = offer.public_key;
         if self.is_authorized(public_key) {
             tracing::debug!(%user, peer = ?self.peer_addr, "offered key matched");
             return Ok(Auth::Accept);
@@ -547,8 +551,9 @@ impl Handler for ClientHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &PublicKey,
+        key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        let public_key = key.public_key;
         if self.is_authorized(public_key) {
             tracing::info!(%user, peer = ?self.peer_addr, "SSH public key authenticated");
             self.auth_user = Some(user.to_owned());
